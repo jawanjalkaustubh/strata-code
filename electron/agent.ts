@@ -3,7 +3,7 @@ import { SHELL_NAME } from './tools';
 /** The line-count idiom the model is shown for its verification step: PowerShell on Windows, the POSIX shell elsewhere (a Mac has no Get-Content). */
 const LINE_COUNT_EXAMPLE = process.platform === 'win32' ? '(Get-Content docs/x.md).Count' : 'wc -l < docs/x.md';
 import {
-  buildProjectProfile, buildRetrievalBlock, chooseVerifyCommands, compactVerifyOutput,
+  buildProjectProfile, buildRetrievalBlock, chooseJsonChecks, chooseVerifyCommands, compactVerifyOutput,
   summarizeDiff, ProjectProfile
 } from './grounding';
 import { detectNarratedIntent, extractEmbeddedToolCalls, isAdvisoryRequest } from './plan';
@@ -31,6 +31,9 @@ export const OLLAMA_NUM_CTX = 32768;
  * sharing the daemon (Code used to send '30s' while the coder was up). One family-wide constant, never shorter.
  */
 export const OLLAMA_KEEP_ALIVE = '15m';
+
+/** A base URL that points at this machine. The local engine is the only host allowed to receive a request from this app. */
+const LOOPBACK_BASE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?([/?#]|$)/i;
 
 export interface AgentMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -471,8 +474,22 @@ export class AgentEngine {
     return this.providerConfig.localServerApiKey || 'strata-local';
   }
 
+  /**
+   * The llama-server base URL, clamped to loopback. `openaiBaseUrl` only ever
+   * comes from provider-config.json on disk (there is no UI field), so without
+   * this clamp a hand-edited or agent-written value would ship the pruned
+   * conversation and the local API key to a remote host on every coding turn.
+   */
+  private localApiBase(): string {
+    const configured = (this.providerConfig.openaiBaseUrl || '').trim();
+    if (!configured) return 'http://127.0.0.1:8080/v1';
+    if (LOOPBACK_BASE.test(configured)) return configured;
+    console.warn(`[Provider Guard] openaiBaseUrl ${configured} is not loopback; using http://127.0.0.1:8080/v1 instead.`);
+    return 'http://127.0.0.1:8080/v1';
+  }
+
   private get localServerBase(): string {
-    return (this.providerConfig.openaiBaseUrl || 'http://127.0.0.1:8080/v1').replace(/\/v1\/?$/, '');
+    return this.localApiBase().replace(/\/v1\/?$/, '');
   }
 
   private async fetchJson(url: string, timeoutMs = 1500, headers?: Record<string, string>): Promise<any | null> {
@@ -1140,7 +1157,7 @@ export class AgentEngine {
   ): Promise<{ content: string; toolCalls: any[]; streamed: boolean }> {
     const is8080 = true;
     const provider = 'llama-server';
-    const endpoint = `${this.providerConfig.openaiBaseUrl || 'http://127.0.0.1:8080/v1'}/chat/completions`;
+    const endpoint = `${this.localApiBase()}/chat/completions`;
     const apiKey = this.localApiKey();
     const actualModel = 'Qwen3-Coder-30B-A3B-Instruct';
 
@@ -1396,7 +1413,7 @@ export class AgentEngine {
       // Probe loopback only. `openaiBaseUrl` is user-settable, so without this a
       // remote base would receive an unsolicited authenticated request from a
       // routine context-window probe.
-      if (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/i.test(base)) {
+      if (!LOOPBACK_BASE.test(base)) {
         this.localContextBudget = 22000;
         return this.localContextBudget;
       }
@@ -2560,7 +2577,8 @@ WORKING METHOD (follow exactly):
       }
       const changed = [...state.edited.values()].map(e => e.path);
       const cmds = chooseVerifyCommands(projectProfile, changed);
-      if (!cmds.length) return { ran: false, passed: true };
+      const jsonChecks = chooseJsonChecks(changed);
+      if (!cmds.length && !jsonChecks.length) return { ran: false, passed: true };
 
       state.verifyRounds++;
       state.editsSinceVerify = 0;
@@ -2568,18 +2586,48 @@ WORKING METHOD (follow exactly):
       collab({
         stage: 'executing',
         title: `Verification Gate (round ${state.verifyRounds})`,
-        message: `Running ${cmds.map(c => `\`${c}\``).join(' ; ')} against ${changed.length} changed file(s)`
+        message: `Running ${[...cmds.map(c => `\`${c}\``), ...jsonChecks.map(f => `JSON check of \`${f}\``)].join(' ; ')} against ${changed.length} changed file(s)`
       });
 
       const results: VerifyRun[] = [];
       for (const cmd of cmds) {
         if (signal.aborted) break;
         const id = `gate_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`;
-        this.send('agent:tool-start', { id, name: 'run_command', args: { command: cmd, gate: true }, autoMode: true });
+        this.send('agent:tool-start', { id, name: 'run_command', args: { command: cmd, gate: true }, autoMode });
+        // These are the opened project's own scripts, so in review mode they go
+        // through the same approval as any other run_command instead of running
+        // unannounced on the strength of the gate being enabled.
+        if (!autoMode) {
+          this.send('agent:status', { state: 'waiting_approval' });
+          const approved = await new Promise<boolean>((resolve) => {
+            this.pendingApprovals.set(id, resolve);
+          });
+          if (!approved) {
+            this.send('agent:tool-finish', { id, name: 'run_command', success: false, output: 'Action rejected by user' });
+            notice(`⏭️ Verification gate skipped: \`${cmd}\` was not approved.`);
+            return { ran: false, passed: true };
+          }
+          this.send('agent:status', { state: 'executing' });
+        }
         const r = await this.tools.runCommand(cmd, 150000);
         this.send('agent:tool-finish', { id, name: 'run_command', success: r.success, output: r.output });
         results.push({ command: cmd, success: r.success, output: r.output });
         if (!r.success) break; // the first failure has to be fixed before the rest means anything
+      }
+      // JSON syntax is checked in-process: no shell, so a filename cannot be
+      // mis-quoted into a fake error or into a subexpression that executes.
+      if (results.every(r => r.success)) {
+        for (const f of jsonChecks) {
+          if (signal.aborted) break;
+          let output = '';
+          try {
+            JSON.parse(fs.readFileSync(this.tools.resolvePath(f), 'utf-8'));
+          } catch (err: any) {
+            output = `JSON syntax error in ${f}: ${err?.message || String(err)}`;
+          }
+          results.push({ command: `JSON check of ${f}`, success: !output, output });
+          if (output) break;
+        }
       }
       const passed = results.length > 0 && results.every(r => r.success);
       state.verifyReports.push({ round: state.verifyRounds, results, passed });

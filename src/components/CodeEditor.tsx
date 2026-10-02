@@ -120,6 +120,12 @@ const CodeEditorInner: React.FC<CodeEditorProps> = ({
     const selectedCode = model.getValueInRange(selection);
     const language = getLanguage(activeTab?.name || '');
 
+    // Generation can take tens of seconds and the user can switch tabs while it
+    // runs: @monaco-editor/react swaps the model on this one editor instance, so
+    // remember the file we started on and refuse to apply the result anywhere else.
+    const targetUri = model.uri.toString();
+    const targetPath = activeTab?.path;
+
     setIsInlineGenerating(true);
     setInlineError(null);
 
@@ -133,14 +139,18 @@ const CodeEditorInner: React.FC<CodeEditorProps> = ({
       });
 
       if (res?.success && typeof res.code === 'string') {
+        if (editor.getModel()?.uri.toString() !== targetUri) {
+          setInlineError('The active file changed while generating, so nothing was applied. Reopen the original file and try again.');
+          return;
+        }
         const op = {
           range: selection,
           text: res.code,
           forceMoveMarkers: true
         };
         editor.executeEdits('inline-ai', [op]);
-        if (activeTab) {
-          onChangeContent(activeTab.path, editor.getValue());
+        if (targetPath) {
+          onChangeContent(targetPath, editor.getValue());
         }
         setIsInlineAiOpen(false);
         setInlinePrompt('');

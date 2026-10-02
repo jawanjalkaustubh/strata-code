@@ -446,8 +446,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
   const handleRemoveAttached = (filePath: string) => {
     setAttachedFiles(prev => prev.filter(f => f !== filePath));
-    // Also remove from input string if present
-    setInput(prev => prev.replace(new RegExp(`@("?)${filePath.replace(/\\/g, '\\\\')}("?)`, 'g'), '').trim());
+    // Also remove from input string if present. Every regex metacharacter has to
+    // be escaped, not just the path separators: a legal Windows name like
+    // `notes (draft.md` or `notes-c++.md` would otherwise throw SyntaxError here
+    // and take the whole renderer down with it.
+    const escaped = filePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    setInput(prev => prev.replace(new RegExp(`@("?)${escaped}("?)`, 'g'), '').trim());
   };
 
   // Stopwatch timer for the thinking counter

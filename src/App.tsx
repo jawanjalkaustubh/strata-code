@@ -353,6 +353,30 @@ export const App: React.FC = () => {
     }
   });
 
+  // The agent writes files on disk under their open tabs. Nothing used to tell
+  // the tab, so the editor kept showing the pre-edit text and the next save
+  // put it back over the agent's work. A clean buffer adopts the new text; a
+  // dirty buffer is the user's own edit, so it is kept and the collision is
+  // said out loud instead of one side silently winning.
+  const syncTabAfterAgentWrite = useEventCallback((diff: { path: string; newContent: string }) => {
+    const norm = (p: string) => p.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+    // The agent reports the path the model used, which may be relative to the
+    // workspace; tabs are keyed by the absolute path the file tree gave them.
+    const key = norm(diff.path);
+    const tab = tabs.find(t => norm(t.path) === key || norm(t.path).endsWith(`/${key}`));
+    if (!tab) return;
+    if (tab.isDirty) {
+      setMessages(prev => [...prev, {
+        id: `stale_${Date.now()}`,
+        role: 'assistant',
+        content: `⚠️ ${tab.name} was changed on disk while you had unsaved edits in that tab. Your version is still open - saving it will overwrite the new one on disk.`,
+        timestamp: new Date().toLocaleTimeString()
+      }]);
+      return;
+    }
+    setTabs(prev => prev.map(t => t.path === tab.path ? { ...t, content: diff.newContent, isDirty: false } : t));
+  });
+
   useEffect(() => {
     refreshFiles();
     refreshModels();
@@ -523,6 +547,10 @@ export const App: React.FC = () => {
         }
         return prev;
       });
+
+      // After the card is finished, never before: the sync can append a bubble,
+      // and the update above only reaches tools on the LAST assistant message.
+      if (tool.success && tool.diff?.path) syncTabAfterAgentWrite(tool.diff);
     });
 
     // Model Pull Progress listener
@@ -585,18 +613,35 @@ export const App: React.FC = () => {
     }
   });
 
+  // Paths whose read failed (missing, or over the main process's 5 MB cap):
+  // their tab shows the reason instead of the file, so saving one would write
+  // that line over the real file. Never savable.
+  const unloadedTabs = useRef<Set<string>>(new Set());
+
   const handleSelectFile = useEventCallback(async (filePath: string) => {
     setIsEditorOpen(true);
     setActiveFile(filePath);
     const existing = tabs.find(t => t.path === filePath);
     if (!existing) {
-      const content = await api?.readFile(filePath) || '';
+      const res = await api?.readFile(filePath);
       const name = filePath.split(/[\\/]/).pop() || 'file';
-      setTabs(prev => [...prev, { path: filePath, name, content }]);
+      if (!res || res.ok !== true) {
+        unloadedTabs.current.add(filePath);
+        setTabs(prev => [...prev, { path: filePath, name, content: `⚠️ ${res?.error || 'Could not read this file.'}` }]);
+        return;
+      }
+      unloadedTabs.current.delete(filePath);
+      setTabs(prev => [...prev, { path: filePath, name, content: res.content }]);
     }
   });
 
   const handleCloseTab = useEventCallback((path: string) => {
+    const tab = tabs.find(t => t.path === path);
+    // The buffer exists only in `tabs`: dropping a dirty one discarded the
+    // edit with no undo path, and the anyDirty effect then reported "nothing
+    // unsaved" to main, disarming the close-the-window prompt too.
+    if (tab?.isDirty && !window.confirm(`${tab.name} has unsaved changes.\n\nClose the tab and discard them?`)) return;
+    unloadedTabs.current.delete(path);
     const remaining = tabs.filter(t => t.path !== path);
     setTabs(remaining);
     if (activeFile === path) {
@@ -614,7 +659,11 @@ export const App: React.FC = () => {
 
   const handleSave = useEventCallback(async (path: string) => {
     const tab = tabs.find(t => t.path === path);
-    if (tab && api?.saveFile) {
+    // Ctrl+S is a reflex and fires with nothing typed: saving a clean buffer
+    // can only overwrite what changed on disk (the agent's own edit), and a
+    // tab that never loaded holds the read error, not the file.
+    if (!tab || !tab.isDirty || unloadedTabs.current.has(path)) return;
+    if (api?.saveFile) {
       await api.saveFile(path, tab.content);
       setTabs(prev => prev.map(t => t.path === path ? { ...t, isDirty: false } : t));
       refreshFiles();

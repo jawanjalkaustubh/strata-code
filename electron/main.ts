@@ -442,6 +442,11 @@ function createWindow() {
     }).then(({ response }) => {
       if (response === 1) {
         forceClose = true;
+        // The dialog above promises that closing stops the agent. On macOS
+        // window-all-closed keeps the app alive, so before-quit (the only
+        // other agent.stop()) never fires and the run kept writing files
+        // into a window that no longer exists.
+        void agent.stop();
         win.close();
       }
     }).catch(() => {});
@@ -454,6 +459,9 @@ function createWindow() {
   win.on('closed', () => {
     mainWindow = null;
     agent.setSender(null);
+    // Idempotent, and the last chance to stop a run: with no window there is
+    // no Stop button, and on macOS the app itself stays alive.
+    void agent.stop();
   });
 
   win.show();
@@ -681,7 +689,15 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     // macOS in development runs inside the stock Electron bundle: the Dock icon is set here so it never shows Electron's (the packaged .app carries its own icns).
     if (IS_MAC && !app.isPackaged) app.dock?.setIcon(path.join(__dirname, '../assets/strata-code-sc-256.png'));
-    Menu.setApplicationMenu(null);
+    // macOS delivers Cmd+C/V/X/A/Z through Edit-menu roles, so the null menu
+    // left the chat box unable to copy, paste, select-all or undo. Only the
+    // app and Edit roles: the accelerators the null menu was there to remove
+    // (close, reload, devtools, fullscreen) stay gone.
+    if (IS_MAC) {
+      Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' }]));
+    } else {
+      Menu.setApplicationMenu(null);
+    }
     await createWindow();
 
     // Hardware detection runs AFTER the window exists and never blocks it.
@@ -837,18 +853,21 @@ ipcMain.handle('workspace:get-files', async (_e, dirPath?: string) => {
   return { root: currentWorkspace, items: getTree(root, 0) };
 });
 
+// Discriminated result, never a message in the content channel: the error and
+// the 5 MB notice used to come back as the file's text, became the tab's
+// buffer, and one Ctrl+S wrote that single line over the real file.
 ipcMain.handle('workspace:read-file', async (_e, filePath: string) => {
   try {
     if (!fs.existsSync(filePath)) {
-      return 'Error: File does not exist.';
+      return { ok: false, error: 'File does not exist.' };
     }
     const stat = fs.statSync(filePath);
     if (stat.size > 5 * 1024 * 1024) {
-      return `⚠️ File exceeds 5MB (${(stat.size / (1024 * 1024)).toFixed(1)}MB). Too large to display safely in editor.`;
+      return { ok: false, error: `File exceeds 5MB (${(stat.size / (1024 * 1024)).toFixed(1)}MB). Too large to display safely in editor.` };
     }
-    return fs.readFileSync(filePath, 'utf-8');
+    return { ok: true, content: fs.readFileSync(filePath, 'utf-8') };
   } catch (err: any) {
-    return `Error: ${err.message}`;
+    return { ok: false, error: err.message };
   }
 });
 

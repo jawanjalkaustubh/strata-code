@@ -204,19 +204,24 @@ export function chooseVerifyCommands(profile: ProjectProfile, changedFiles: stri
   const js = changedFiles.filter(f => /\.(m?js|cjs)$/i.test(f)).slice(0, 6);
   const ts = changedFiles.filter(f => /\.(ts|tsx)$/i.test(f));
   const py = changedFiles.filter(f => /\.py$/i.test(f)).slice(0, 10);
-  const json = changedFiles.filter(f => /\.json$/i.test(f) && !/package-lock|tsconfig/i.test(f)).slice(0, 5);
 
   if (js.length && !(profile.kind === 'node' && profile.typescript && ts.length === 0 && cmds.length)) {
     for (const f of js) cmds.push(`node --check ${q(f)}`);
   }
   if (py.length) cmds.push(`${process.platform === 'win32' ? 'python' : 'python3'} -m py_compile ${py.map(q).join(' ')}`);
-  for (const f of json) {
-    cmds.push(`node -e "JSON.parse(require('fs').readFileSync(${JSON.stringify(f)},'utf8'))"`);
-  }
 
   // De-duplicate while preserving order, and keep the gate cheap.
   const seen = new Set<string>();
   return cmds.filter(c => (seen.has(c) ? false : (seen.add(c), true))).slice(0, 6);
+}
+
+/**
+ * The changed files whose JSON the gate should parse. The gate does this
+ * in-process (JSON.parse of the file): a model-chosen filename must never be
+ * interpolated into a shell command, and no shell can quote it both ways.
+ */
+export function chooseJsonChecks(changedFiles: string[]): string[] {
+  return changedFiles.filter(f => /\.json$/i.test(f) && !/package-lock|tsconfig/i.test(f)).slice(0, 5);
 }
 
 /** Keep only the lines of a failed verification that tell the model what to fix. */

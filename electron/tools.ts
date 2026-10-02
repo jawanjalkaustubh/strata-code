@@ -354,6 +354,11 @@ export class ToolExecutor {
               let matches = true;
               let matchedOldCount = 0;
               let targetIdx = 0;
+              // Anchor on the first line that really matched, not on `i`: blank lines
+              // are skipped below, so an `i` sitting on one would both swallow that
+              // blank line into the splice and take its empty string as the file's
+              // indentation, flattening the replacement to column 0.
+              let firstMatchedIdx = -1;
               for (let k = i; k < oldLines.length && targetIdx < targetLinesBothTrimmed.length; k++) {
                 const oldTrimmed = oldLines[k].trim();
                 if (oldTrimmed === '') continue;
@@ -361,16 +366,17 @@ export class ToolExecutor {
                   matches = false;
                   break;
                 }
+                if (firstMatchedIdx === -1) firstMatchedIdx = k;
                 targetIdx++;
-                matchedOldCount = (k - i) + 1;
+                matchedOldCount = (k - firstMatchedIdx) + 1;
               }
               if (matches && targetIdx === targetLinesBothTrimmed.length) {
-                matchIndex = i;
+                matchIndex = firstMatchedIdx;
                 matchedVia = 'indentation-tolerant';
                 // Re-indent: shift the replacement by the difference between the
                 // file's indentation and the target's, so a model that dropped
                 // 4 spaces of nesting still produces correctly nested code.
-                const fileIndent = (oldLines[i].match(/^\s*/) || [''])[0];
+                const fileIndent = (oldLines[matchIndex].match(/^\s*/) || [''])[0];
                 const firstTargetLine = normTarget.split('\n').find(l => l.trim().length > 0) || '';
                 const targetIndent = (firstTargetLine.match(/^\s*/) || [''])[0];
                 const repLinesRaw = normReplacement.split('\n');

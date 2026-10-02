@@ -18,12 +18,33 @@ for s in 16 32 64 128 256; do
 done
 iconutil -c icns "$ICONSET" -o assets/strata-code.icns
 
+# Ship only what the main process needs (package.json, dist/, dist-electron/,
+# assets/): the same exclusion set as installer/package.ps1, because the repo
+# also holds internal notes, backups and a second checkout under .claude.
+IGNORE=(
+  '^/node_modules' '^/src' '^/electron' '^/installer' '^/release' '^/scratchpad'
+  '^/backup-' '^/agent-leftovers-' '^/\.git' '^/\.claude' '^/public'
+  '^/index\.html$' '^/(?!EULA\.md$)[^/]+\.md$' '^/[^/]+\.ps1$' '^/[^/]+\.bat$'
+  '^/[^/]+\.vbs$' '^/[^/]+\.py$' '^/tsconfig\.json$' '^/vite\.config\.ts$'
+  '^/tailwind\.config\.js$' '^/postcss\.config\.js$' '^/package-lock\.json$'
+  '^/\.gitignore$' '^/strata-live-session\.md$' '^/[^/]+\.log$'
+)
+
 npx @electron/packager . "Strata Code" \
   --platform=darwin --arch="$ARCH" --out=release --overwrite \
   --icon=assets/strata-code.icns \
   --app-bundle-id=com.kaustubhjawanjal.stratacode \
-  --ignore='^/(release|installer|scratchpad|.*\.ps1|.*\.bat|.*\.vbs)' \
-  --extra-resource=EULA.md
+  --prune=true --asar=false "${IGNORE[@]/#/--ignore=}" \
+  --extra-resource=EULA.md --extra-resource=installer/LICENSES
+
+# Same leak check as installer/package.ps1: a packaged tree that still holds the
+# sources, node_modules or .claude must not reach a release zip. --asar=false
+# above keeps the layout inspectable, as the Windows package does.
+for leak in node_modules .claude src electron public; do
+  if [ -e "release/Strata Code-darwin-$ARCH/Strata Code.app/Contents/Resources/app/$leak" ]; then
+    echo "$leak leaked into the package" >&2; exit 1
+  fi
+done
 
 cd release && ditto -c -k --keepParent "Strata Code-darwin-$ARCH/Strata Code.app" "Strata-Code-macOS-$ARCH.zip"
 shasum -a 256 "Strata-Code-macOS-$ARCH.zip" > "Strata-Code-macOS-$ARCH.zip.sha256"
