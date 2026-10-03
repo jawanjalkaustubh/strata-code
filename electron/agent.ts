@@ -35,6 +35,9 @@ export const OLLAMA_KEEP_ALIVE = '15m';
 /** A base URL that points at this machine. The local engine is the only host allowed to receive a request from this app. */
 const LOOPBACK_BASE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?([/?#]|$)/i;
 
+/** run_command lines that only look at the workspace: the loop guard counts them, and an advisory run is held to them. */
+const READ_ONLY_COMMAND = /^\s*(get-childitem|gci|ls|dir|cat|type|get-content|gc|find|findstr|select-string|tree|wc|head|tail|measure-object|get-item|test-path)\b/i;
+
 export interface AgentMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
@@ -145,6 +148,8 @@ export class AgentEngine {
 
   /** Runs in flight (a new run aborts the previous one, so this is briefly 2). */
   private activeRuns = 0;
+  /** Bumped by every run. A run whose token is no longer the latest has been superseded. */
+  private runSeq = 0;
   isRunActive(): boolean {
     return this.activeRuns > 0;
   }
@@ -741,9 +746,11 @@ export class AgentEngine {
     const port = this.coderServerPort();
     if (process.platform !== 'win32') {
       // pgrep -f matches the full command line; anchored on the binary name and the port.
+      // The trailing class is [^0-9] and not \s: pgrep compiles a POSIX ERE, where
+      // \s is not a class, so BSD libc reads it as the letter s and nothing matches.
       return new Promise((resolve) => {
         try {
-          execFile('pgrep', ['-f', `llama-server.*--port[ =]${port}(\\s|$)`], { timeout: 3000 }, (err: any, stdout: any) => {
+          execFile('pgrep', ['-f', `llama-server.*--port[ =]${port}([^0-9]|$)`], { timeout: 3000 }, (err: any, stdout: any) => {
             if (err) return resolve([]);
             resolve(String(stdout || '').split(/\s+/).map(v => parseInt(v, 10)).filter(v => Number.isFinite(v) && v > 0 && v !== process.pid));
           });
@@ -1262,8 +1269,8 @@ export class AgentEngine {
       // A 400 that is NOT about context (bad tool schema, malformed message
       // sequence) used to be retried as if it were, masking the real error.
       const isRetryableStatus = res.status === 400 || res.status === 413 || res.status === 500;
-      if (!retryAttempt && isRetryableStatus && (looksLikeContextOverflow || res.status === 400)) {
-        console.warn(`[Context Guard] Context limit exceeded on ${endpoint} (${res.status}). Aggressively pruning history to 12000 tokens and retrying...`);
+      if (!retryAttempt && isRetryableStatus && looksLikeContextOverflow) {
+        console.warn(`[Context Guard] Context limit exceeded on ${endpoint} (${res.status}): ${errText}. Aggressively pruning history to 12000 tokens and retrying...`);
         const emergencyCompacted = this.getPrunedHistory(messages, 12000);
         return this.callOpenAICompatible(emergencyCompacted, model, signal, provider, taskMode, onToken, useTools, true);
       }
@@ -1850,6 +1857,12 @@ export class AgentEngine {
           }
 
           if (msg.tool_calls && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+            // Ollama omits the call id. Stamp one here so the same object carries it
+            // into history: Pass-4 compaction pairs tool results by id and drops
+            // every result whose call has none.
+            for (const c of msg.tool_calls) {
+              if (c && !c.id) c.id = `call_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+            }
             toolCalls.push(...msg.tool_calls);
           }
 
@@ -1940,6 +1953,13 @@ export class AgentEngine {
     }
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
+    // The aborted run keeps unwinding its in-flight tool (only stop() kills the
+    // child), so it must not append to the history this run now owns, nor report
+    // idle while this run is still streaming.
+    const runId = ++this.runSeq;
+    const pushHistory = (msg: AgentMessage) => {
+      if (runId === this.runSeq) this.history.push(msg);
+    };
 
     const gpuDesc = this.gpuName || 'Hardware Accelerated GPU';
 
@@ -2350,7 +2370,7 @@ WORKING METHOD (follow exactly):
           success: false,
           output: 'Action halted: Identical tool call repeated 3 times.'
         });
-        this.history.push({
+        pushHistory({
           role: 'tool',
           name: toolName,
           tool_call_id: callId,
@@ -2374,7 +2394,7 @@ WORKING METHOD (follow exactly):
         });
 
         if (!approved) {
-          this.history.push({
+          pushHistory({
             role: 'tool',
             name: toolName,
             tool_call_id: callId,
@@ -2411,11 +2431,16 @@ WORKING METHOD (follow exactly):
           };
         }
       }
-      if (!refused && advisoryRun && (toolName === 'write_file' || toolName === 'edit_file')) {
+      // run_command is part of the no-edit promise: `prettier --write .` or
+      // `git checkout -- .` changes the workspace through the one tool an advisory
+      // run would otherwise keep, so it is held to the read-only shape.
+      const advisoryBlocked = toolName === 'write_file' || toolName === 'edit_file'
+        || (toolName === 'run_command' && !READ_ONLY_COMMAND.test(String(toolArgs.command || '').trim()));
+      if (!refused && advisoryRun && advisoryBlocked) {
         refused = true;
         result = {
           success: false,
-          output: `Refused: this is an analysis request ("suggest", "review", "inspect"...), so files must not be modified. Put your findings in your reply instead - concrete file:line references and what you would change. If the user wants the changes applied, they will ask.`
+          output: `Refused: this is an analysis request ("suggest", "review", "inspect"...), so nothing may change the workspace. Put your findings in your reply instead - concrete file:line references and what you would change. If the user wants the changes applied, they will ask.`
         };
       }
       if (!refused && toolName === 'write_file') {
@@ -2485,7 +2510,7 @@ WORKING METHOD (follow exactly):
       // row is how a finished run burned its whole token budget.
       if (toolName === 'run_command') {
         const cmd = String(toolArgs.command || '').trim();
-        const isInspection = /^\s*(get-childitem|gci|ls|dir|cat|type|get-content|gc|find|findstr|select-string|tree|wc|head|tail|measure-object|get-item|test-path)\b/i.test(cmd);
+        const isInspection = READ_ONLY_COMMAND.test(cmd);
         state.inspectCmdStreak = isInspection ? state.inspectCmdStreak + 1 : 0;
         if (isInspection && state.inspectCmdStreak >= 3) {
           guardNote += `\n\n[Loop guard] That is ${state.inspectCmdStreak} inspection commands in a row. Listing and printing files through run_command is expensive; use search_codebase / list_files / read_file with a line range instead - or, if the deliverable already exists, stop and reply "DONE:".`;
@@ -2546,7 +2571,7 @@ WORKING METHOD (follow exactly):
         diff: result.diff
       });
 
-      this.history.push({
+      pushHistory({
         role: 'tool',
         name: toolName,
         tool_call_id: callId,
@@ -2815,6 +2840,6 @@ WORKING METHOD (follow exactly):
       });
     }
 
-    this.send('agent:status', { state: 'idle' });
+    if (runId === this.runSeq) this.send('agent:status', { state: 'idle' });
   }
 }

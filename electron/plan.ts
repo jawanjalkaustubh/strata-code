@@ -40,6 +40,11 @@ export function detectCompletionClaim(text: string): boolean {
   return /\b(all (?:tasks|steps|changes) (?:are )?(?:complete|done|implemented)|task(?:s)? (?:is|are) (?:now )?complete|(?:implementation|changes?) (?:is|are|has been) complete|i(?:'ve| have) (?:now )?(?:completed|finished|implemented)|summary of (?:the )?changes|changes made:|done\.|complete\.)\b/.test(t);
 }
 
+// A fenced JSON block only becomes a tool call if it names a real tool: a reply
+// showing a package.json or a manifest also has a "name" key, and accepting it
+// would strip the block from the answer and dispatch a tool that does not exist.
+const TOOL_NAMES = new Set(['search_codebase', 'read_file', 'write_file', 'edit_file', 'list_files', 'run_command']);
+
 export function extractEmbeddedToolCalls(text: string): { calls: any[]; stripped: string } {
   const calls: any[] = [];
   let stripped = text || '';
@@ -50,7 +55,7 @@ export function extractEmbeddedToolCalls(text: string): { calls: any[]; stripped
       const obj = JSON.parse(jsonText);
       const name = obj?.name || obj?.function?.name || obj?.tool;
       const args = obj?.arguments ?? obj?.parameters ?? obj?.function?.arguments ?? obj?.args ?? {};
-      if (typeof name === 'string' && name && typeof args === 'object') {
+      if (typeof name === 'string' && TOOL_NAMES.has(name) && typeof args === 'object') {
         calls.push({
           id: `call_text_${Date.now()}_${calls.length}`,
           type: 'function',

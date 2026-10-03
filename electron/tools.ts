@@ -16,11 +16,17 @@ export interface ToolResult {
  * Previously `resolvePath` returned ANY absolute path unchanged, and relative
  * paths could `..` their way out of the workspace - so an autonomous run could
  * write anywhere the Electron process had rights, including system directories.
+ *
+ * The two defaults are the owner's dev trees and are Windows paths: off Windows
+ * `path.resolve` would turn them into junk roots under the current directory,
+ * so there the open workspace is the only root.
  */
-export const DEFAULT_ALLOWED_ROOTS = [
-  'D:\\AntiGravity',
-  'C:\\AI_dev'
-];
+export const DEFAULT_ALLOWED_ROOTS = process.platform === 'win32'
+  ? [
+      'D:\\AntiGravity',
+      'C:\\AI_dev'
+    ]
+  : [];
 
 const IGNORED_DIRS = new Set([
   'node_modules', '.git', 'dist', 'dist-electron', 'Cache', 'GPUCache',
@@ -50,9 +56,12 @@ export class PathNotAllowedError extends Error {
 export class ToolExecutor {
   workspaceDir: string;
   allowedRoots: string[];
+  /** The roots this executor was built with; a workspace switch rebuilds from these. */
+  private readonly baseRoots: string[];
 
   constructor(workspaceDir: string, allowedRoots: string[] = DEFAULT_ALLOWED_ROOTS) {
     this.workspaceDir = workspaceDir;
+    this.baseRoots = [...allowedRoots];
     this.allowedRoots = ToolExecutor.normalizeRoots([...allowedRoots, workspaceDir]);
   }
 
@@ -73,8 +82,11 @@ export class ToolExecutor {
   setWorkspace(dir: string) {
     this.workspaceDir = dir;
     // A newly opened workspace becomes an allowed root in its own right, so
-    // opening a project outside D:\AntiGravity still works.
-    this.allowedRoots = ToolExecutor.normalizeRoots([...this.allowedRoots, dir]);
+    // opening a project outside D:\AntiGravity still works. Rebuilt from the
+    // base roots, never appended to the current list: appending meant every
+    // folder ever opened in a session - including one picked just to browse -
+    // stayed writable until restart.
+    this.allowedRoots = ToolExecutor.normalizeRoots([...this.baseRoots, dir]);
   }
 
   /** True when `candidate` is inside `root` (or is `root` itself). */
@@ -92,11 +104,33 @@ export class ToolExecutor {
     return this.allowedRoots.some(root => ToolExecutor.isInside(resolved, root));
   }
 
+  /**
+   * The real path behind `p`, walking up to its deepest existing ancestor when
+   * the file itself does not exist yet (write_file on a new path).
+   */
+  private static canonical(p: string): string {
+    let head = p;
+    const tail: string[] = [];
+    for (;;) {
+      try { return path.join(fs.realpathSync.native(head), ...tail.slice().reverse()); } catch {}
+      const parent = path.dirname(head);
+      if (parent === head) return p;
+      tail.push(path.basename(head));
+      head = parent;
+    }
+  }
+
   resolvePath(targetPath: string): string {
     const resolved = path.resolve(
       path.isAbsolute(targetPath) ? targetPath : path.join(this.workspaceDir, targetPath)
     );
-    if (!this.allowedRoots.some(root => ToolExecutor.isInside(resolved, root))) {
+    // Containment is checked on the canonical path: `path.resolve` is pure
+    // string arithmetic, so a symlink or junction inside the workspace pointing
+    // anywhere else used to pass straight through. The roots are canonicalised
+    // too, otherwise a dev tree reached through a junction or a mapped drive
+    // would refuse its own files.
+    const real = ToolExecutor.canonical(resolved);
+    if (!this.allowedRoots.some(root => ToolExecutor.isInside(real, ToolExecutor.canonical(root)))) {
       throw new PathNotAllowedError(resolved, this.allowedRoots);
     }
     return resolved;
@@ -190,7 +224,14 @@ export class ToolExecutor {
       return { success: false, output: err.message };
     }
     try {
-      const oldContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, 'utf-8') : '';
+      // The previous content is read in full for the diff, so the same 10MB cap
+      // read_file enforces has to hold here: without it a huge generated file
+      // stalls the main process and pins its old and new text in renderer state.
+      const existing = fs.existsSync(fullPath) ? fs.statSync(fullPath) : null;
+      if (existing && existing.size > 10 * 1024 * 1024) {
+        return { success: false, output: `File ${filePath} is too large (> 10MB) to overwrite safely.` };
+      }
+      const oldContent = existing ? fs.readFileSync(fullPath, 'utf-8') : '';
       fs.mkdirSync(path.dirname(fullPath), { recursive: true });
       fs.writeFileSync(fullPath, content, 'utf-8');
       const oldLines = oldContent ? oldContent.split('\n').length : 0;
@@ -295,6 +336,11 @@ export class ToolExecutor {
       }
       if (!targetContent || !targetContent.trim()) {
         return { success: false, output: `targetContent is empty. Provide the exact lines to replace (copied from read_file output, without the "NN: " line-number prefixes). To create a new file or overwrite one, use write_file.` };
+      }
+      // Same 10MB cap as read_file and write_file: the whole file is read, and
+      // both its old and new text travel to the renderer in the diff.
+      if (fs.statSync(fullPath).size > 10 * 1024 * 1024) {
+        return { success: false, output: `File ${filePath} is too large (> 10MB) to edit safely.` };
       }
       const rawContent = fs.readFileSync(fullPath, 'utf-8');
       const hasCrlf = rawContent.includes('\r\n');
@@ -550,7 +596,34 @@ export class ToolExecutor {
     let truncated = false;
     const MAX_FILES = 1500;
     const MAX_BYTES = 768 * 1024;
+    // A single line this long is a generated blob; `re` is model-supplied and
+    // may backtrack catastrophically, and one such test never returns - the
+    // deadline below cannot pre-empt it because the scan is synchronous.
+    const MAX_LINE = 4000;
     const deadline = Date.now() + 4000;
+
+    const scanFile = (full: string, rel: string) => {
+      let content: string;
+      try {
+        const st = fs.statSync(full);
+        if (st.size > MAX_BYTES) return;
+        content = fs.readFileSync(full, 'utf-8');
+      } catch { return; }
+      filesScanned++;
+      const lines = content.split('\n');
+      let hitInFile = 0;
+      for (let i = 0; i < lines.length; i++) {
+        if (Date.now() > deadline) { truncated = true; return; }
+        if (lines[i].length > MAX_LINE) continue;
+        re.lastIndex = 0;
+        if (!re.test(lines[i])) continue;
+        if (hitInFile === 0) filesMatched++;
+        hitInFile++;
+        results.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 180)}`);
+        if (results.length >= maxResults) { truncated = true; return; }
+        if (hitInFile >= 12) { results.push(`${rel}: ... more matches in this file omitted`); return; }
+      }
+    };
 
     const visit = (dir: string, depth: number) => {
       if (truncated || depth > 8 || filesScanned >= MAX_FILES || Date.now() > deadline) return;
@@ -558,6 +631,7 @@ export class ToolExecutor {
       try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
       for (const e of entries) {
         if (truncated || results.length >= maxResults) { truncated = results.length >= maxResults; return; }
+        if (Date.now() > deadline) { truncated = true; return; }
         const full = path.join(dir, e.name);
         if (e.isDirectory()) {
           if (IGNORED_DIRS.has(e.name) || e.name.startsWith('.') || /^(backup|agent-leftovers)/i.test(e.name)) continue;
@@ -571,33 +645,19 @@ export class ToolExecutor {
         if (/\.(min\.js|min\.css|map|log)$|package-lock\.json$|\.lock$|-live-session\.md$|\.bak(-[\w-]+)?$/i.test(e.name)) continue;
         const rel = path.relative(this.workspaceDir, full).replace(/\\/g, '/');
         if (globRe && !globRe.test(rel)) continue;
-        let content: string;
-        try {
-          const st = fs.statSync(full);
-          if (st.size > MAX_BYTES) continue;
-          content = fs.readFileSync(full, 'utf-8');
-        } catch { continue; }
-        filesScanned++;
-        const lines = content.split('\n');
-        let hitInFile = 0;
-        for (let i = 0; i < lines.length; i++) {
-          re.lastIndex = 0;
-          if (!re.test(lines[i])) continue;
-          if (hitInFile === 0) filesMatched++;
-          hitInFile++;
-          results.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 180)}`);
-          if (results.length >= maxResults) { truncated = true; break; }
-          if (hitInFile >= 12) { results.push(`${rel}: ... more matches in this file omitted`); break; }
-        }
+        scanFile(full, rel);
       }
     };
 
     const stat = fs.statSync(root);
     if (stat.isFile()) {
-      visit(path.dirname(root), 8); // depth 8 => only this dir, no recursion
+      // Scan only the file asked for. Scanning its whole directory and then
+      // filtering by prefix reported "No matches" whenever the result cap was
+      // reached before the file's turn came, or whenever the file sat outside
+      // the workspace and so had a `..`-prefixed rel that the filter dropped.
       const rel = path.relative(this.workspaceDir, root).replace(/\\/g, '/');
-      const filtered = results.filter(r => r.startsWith(rel + ':'));
-      return { success: true, output: filtered.length ? filtered.join('\n') : `No matches for /${query}/ in ${rel}.` };
+      scanFile(root, rel);
+      return { success: true, output: results.length ? results.join('\n') : `No matches for /${query}/ in ${rel}.` };
     }
     visit(root, 0);
 
@@ -657,20 +717,31 @@ export class ToolExecutor {
           let output = (stdout + (stderr ? `\n[STDERR]\n${stderr}` : '')).trim();
           // `strataKilled` is stamped by killTrackedChildren (user Stop / quit).
           const killed = timedOut || (child as any).strataKilled === true || !!(error && error.killed);
+          // On maxBuffer overflow Node kills only the shell itself and sets no
+          // exit code, so the tree has to come down here and the report must
+          // say what happened - otherwise a command that never failed came back
+          // as "[exit code 1]" with its children still running.
+          const overflowed = !!error && (error as any).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+          if (overflowed) killTree(child.pid).then(() => { try { child.kill(); } catch {} });
           if (timedOut) {
             output = `[TIMEOUT] Command timed out after ${Math.round(timeout / 1000)} seconds; its whole process tree was terminated.\n${output}`;
           } else if (killed) {
             output = `[STOPPED] Command was terminated (stop requested).\n${output}`;
+          } else if (overflowed) {
+            output = `[OUTPUT LIMIT] Command produced more than 10 MB of output; it and its children were terminated. Re-run it writing to a file, or filter the output.\n${output}`;
           } else if (!output && error) {
             output = `Command failed with error: ${error.message}`;
           } else if (!output) {
             output = 'Executed with no output';
           }
           const exitCode = error && typeof (error as any).code === 'number' ? (error as any).code : (error ? 1 : 0);
-          if (error && !killed) output = `[exit code ${exitCode}]\n${output}`;
+          if (error && !killed && !overflowed) output = `[exit code ${exitCode}]\n${output}`;
+          const MAX_OUTPUT = 8000;
           resolve({
             success: !error && !killed,
-            output: output.slice(0, 8000)
+            // Mark the cut: a silently clipped tail looked to the model like the
+            // command had simply stopped there.
+            output: output.length > MAX_OUTPUT ? `${output.slice(0, MAX_OUTPUT)}\n... [output truncated]` : output
           });
         }
       );

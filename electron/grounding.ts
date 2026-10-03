@@ -199,7 +199,12 @@ export function buildProjectProfile(workspaceDir: string): ProjectProfile {
  */
 export function chooseVerifyCommands(profile: ProjectProfile, changedFiles: string[]): string[] {
   const cmds: string[] = [...profile.verifyCommands];
-  const q = (f: string) => `'${f.replace(/'/g, "''")}'`;
+  // An apostrophe in a filename needs the shell's own escape: PowerShell doubles
+  // it inside single quotes, POSIX has to close the quote and reopen. Doubling on
+  // POSIX silently drops the character, so the check runs on a name that does not exist.
+  const q = (f: string) => process.platform === 'win32'
+    ? `'${f.replace(/'/g, "''")}'`
+    : `'${f.replace(/'/g, "'\\''")}'`;
 
   const js = changedFiles.filter(f => /\.(m?js|cjs)$/i.test(f)).slice(0, 6);
   const ts = changedFiles.filter(f => /\.(ts|tsx)$/i.test(f));

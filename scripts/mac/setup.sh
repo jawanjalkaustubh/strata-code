@@ -180,7 +180,12 @@ else
   if ollama list 2>/dev/null | awk '{print $1}' | grep -qx "$GENERAL"; then
     log "$GENERAL already pulled"
   else
-    confirm "Pull $GENERAL into Ollama now (large download)?" && run_live ollama pull "$GENERAL" || log "Skipped $GENERAL; pull it later with: ollama pull $GENERAL"
+    # Not `confirm && pull || log`: that reports a FAILED pull as a decline and hides the error.
+    if confirm "Pull $GENERAL into Ollama now (large download)?"; then
+      run_live ollama pull "$GENERAL" || log "Pull of $GENERAL failed; retry later with: ollama pull $GENERAL"
+    else
+      log "Skipped $GENERAL; pull it later with: ollama pull $GENERAL"
+    fi
   fi
 fi
 

@@ -116,12 +116,15 @@ if (-not (Test-Path (Join-Path $RuntimeDir "llama.cpp\llama-server.exe"))) { Fai
 
 $gpuName = $null; $vramGB = 0; $driver = $null
 try {
-    $smi = & nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits 2>$null
+    # PowerShell 5.1 turns native stderr into a terminating error under "Stop", so
+    # route the redirect through cmd (same trick as package.ps1): a driver warning
+    # on nvidia-smi's stderr must not make a healthy card look absent.
+    $smi = & cmd.exe /c "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits 2>nul"
     if ($smi) {
         $parts = ($smi | Select-Object -First 1).ToString().Split(",")
         $gpuName = $parts[0].Trim(); $vramGB = [math]::Round([double]$parts[1].Trim() / 1024, 1); $driver = $parts[2].Trim()
     }
-} catch {}
+} catch { Log "nvidia-smi query failed: $($_.Exception.Message)" "Yellow" }
 if (-not $gpuName) {
     Fail "No NVIDIA GPU detected (nvidia-smi not found). Strata Code's coder server needs an NVIDIA GPU with a CUDA 12 capable driver."
 }
@@ -177,6 +180,11 @@ if ($SkipOllama) {
         Log "Downloading the official Ollama installer (~1.5 GB)..."
         & curl.exe -L --fail --retry 5 --retry-delay 5 -C - -o $setup "https://ollama.com/download/OllamaSetup.exe"
         if ($LASTEXITCODE -ne 0) { Fail "Could not download OllamaSetup.exe. Install Ollama from https://ollama.com and re-run." }
+        # This runs a freshly downloaded executable, so the Authenticode signature is the
+        # only thing standing between a hijacked download and silent code execution.
+        $sig = Get-AuthenticodeSignature $setup
+        if ($sig.Status -ne "Valid") { Fail "OllamaSetup.exe is not validly signed (signature status: $($sig.Status)). Nothing was run. Install Ollama yourself from https://ollama.com and re-run this installer." }
+        Log "Ollama installer signature valid ($($sig.SignerCertificate.Subject))." "Green"
         Log "Running the Ollama installer silently..."
         $p = Start-Process -FilePath $setup -ArgumentList "/silent" -PassThru -Wait
         if ($p.ExitCode -ne 0) { Log "Ollama installer exit code $($p.ExitCode)" "Yellow" }
@@ -239,9 +247,18 @@ if ($SkipModels) {
         $attempt++
         & curl.exe -L --fail --retry 3 --retry-delay 10 -C - --progress-bar -o $ggufPath $url
         if ((Test-Path $ggufPath) -and ((Get-Item $ggufPath).Length -eq $coderInfo.Bytes)) { $done = $true }
+        elseif ((Test-Path $ggufPath) -and ((Get-Item $ggufPath).Length -gt $coderInfo.Bytes)) {
+            # Already past the expected size, so resuming from EOF can never reach it and
+            # every retry (and every re-run) would fail instantly. Delete the file here,
+            # otherwise the user is told to re-run forever with no way out.
+            # The file is kept: deleting a download this size on the user's behalf is worse than
+            # leaving it, and they may want to inspect it or resume onto a corrected expectation.
+            $actual = (Get-Item $ggufPath).Length
+            Fail "$($coderInfo.Name) is $actual bytes, expected $($coderInfo.Bytes) - the file upstream is not the one this installer knows. Check for a newer Strata Code release, then delete $ggufPath to start the download over."
+        }
         elseif ($attempt -lt 6) { Log "Download interrupted (attempt $attempt). Retrying in 10 s..." "Yellow"; Start-Sleep -Seconds 10 }
     }
-    if (-not $done) { Fail "Coder model download did not complete. Re-run Install.bat to resume." }
+    if (-not $done) { Fail "Coder model download did not complete. Re-run Install.bat to resume, or delete $ggufPath first to start the download over." }
     Log "Coder model downloaded and size-verified." "Green"
 }
 

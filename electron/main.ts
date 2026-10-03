@@ -10,7 +10,7 @@ import {
   coderServerExe, coderServerArgs, coderModelPath, coderConfig, defaultWorkspace, rememberWorkspace, runtimeDir, modelsDir, installRoot,
   ensureUnixPath, whichSync, CODER_SERVER_BINARY, IS_WIN, IS_MAC
 } from './paths';
-import { deletePresence } from './presence';
+import { deletePresence, readSiblingPresence, appLabel } from './presence';
 import { trackChild, killTree, killTrackedChildren } from './children';
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
@@ -248,15 +248,28 @@ class OllamaProcessManager {
   }
 
   async restartOllamaService(): Promise<{ success: boolean; message?: string; error?: string }> {
-    // 1. Force terminate any hung or running Ollama processes
-    try {
-      if (process.platform === 'win32') {
-        execSync('taskkill /F /IM ollama.exe /T', { stdio: 'ignore', timeout: 4000 });
-      } else {
-        execSync('pkill -9 ollama', { stdio: 'ignore', timeout: 4000 });
-      }
-    } catch {
-      // Ignored: process may not have been active
+    // The daemon and its runners are shared by every Strata app (the same
+    // sibling rule releaseOllamaVramAtQuit follows): killing it here would
+    // reset a sibling's in-flight request and make it reload its weights from
+    // disk, so a live sibling refuses the restart instead.
+    const siblings = readSiblingPresence();
+    if (siblings.length) {
+      return {
+        success: false,
+        error: `${siblings.map(s => appLabel(s.app)).join(' and ')} is using Ollama right now. Close it before restarting the service.`
+      };
+    }
+
+    // 1. Force terminate any hung or running Ollama processes. Asynchronously:
+    //    both of these were execSync, so the window froze for up to 4 s plus
+    //    the delay below. Forced stays forced - a hung daemon that no longer
+    //    answers /api/version is exactly what this button is for.
+    if (IS_WIN) {
+      await runProbe('taskkill', ['/F', '/IM', 'ollama.exe', '/T'], 4000);
+    } else {
+      // -x: exact process name, so a path or argv that merely contains
+      // "ollama" is not reaped along with it.
+      await runProbe('pkill', ['-9', '-x', 'ollama'], 4000);
     }
 
     // Small delay to allow Windows to cleanly release port 11434
@@ -310,10 +323,41 @@ const agent = new AgentEngine(currentWorkspace);
 // Provider configuration (local engines only: Ollama and the llama.cpp coder)
 const providerConfigPath = path.join(app.getPath('userData'), 'provider-config.json');
 
+/** Every key a provider config may carry (agent.ts ProviderConfig). */
+const PROVIDER_CONFIG_KEYS = [
+  'activeProvider', 'ollamaModel', 'codingModel', 'generalModel', 'openaiBaseUrl',
+  'disableVramArbiter', 'ollamaKeepAlive', 'coderAutoStart', 'coderIdleMinutes',
+  'localServerApiKey', 'allowPaidApis', 'verificationGate'
+];
+
+/** Same loopback rule the agent clamps its base URL with (agent.ts localApiBase). */
+const LOOPBACK_BASE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?([/?#]|$)/i;
+
+/**
+ * Unknown keys dropped and a non-loopback `openaiBaseUrl` refused before the
+ * config is stored or handed to the agent. This file is hand-editable and the
+ * renderer can write it over IPC, while the base URL is where every coding
+ * turn posts the prompt, the grounding dump and file contents.
+ */
+function sanitizeProviderConfig(raw: any): any {
+  const out: any = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const key of PROVIDER_CONFIG_KEYS) {
+    const value = raw[key];
+    if (value === undefined) continue;
+    if (key === 'openaiBaseUrl' && String(value).trim() && !LOOPBACK_BASE.test(String(value).trim())) {
+      console.warn(`[Provider Guard] Ignoring non-loopback openaiBaseUrl: ${value}`);
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
 function getStoredProviderConfig() {
   try {
     if (fs.existsSync(providerConfigPath)) {
-      return JSON.parse(fs.readFileSync(providerConfigPath, 'utf-8'));
+      return sanitizeProviderConfig(JSON.parse(fs.readFileSync(providerConfigPath, 'utf-8')));
     }
   } catch {}
   return {
@@ -332,6 +376,10 @@ agent.onConfigUpdate = (config) => {
 };
 
 function createWindow() {
+  // Per window, not for the life of the app: one "Close anyway" used to latch
+  // this forever, so on macOS every later close skipped the unsaved-changes
+  // prompt (app.on('activate') builds a fresh window after the first closes).
+  forceClose = false;
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -565,6 +613,18 @@ setInterval(() => {
  * coder:event so the status bar can say why instead of "coder offline".
  */
 async function startCoderServer(reason: string): Promise<boolean> {
+  // Both callers (agent.onCoderNeeded and engine:take-gpu) can arrive while
+  // the probe and the VRAM eviction below are still awaiting, and nothing is
+  // recorded until the spawn: two llama-servers would race for :8080, and the
+  // loser - the one left in coderChild - would null it on exit, detaching the
+  // live 26 GB server from the idle stop and from engine:status.
+  if (coderStarting) return coderStarting;
+  coderStarting = startCoderServerOnce(reason).finally(() => { coderStarting = null; });
+  return coderStarting;
+}
+let coderStarting: Promise<boolean> | null = null;
+
+async function startCoderServerOnce(reason: string): Promise<boolean> {
   if (quitting) return false;
   const exe = coderServerExe();
   if (!exe) {
@@ -804,6 +864,23 @@ ipcMain.on('window:set-dirty', (_event, dirty: boolean) => {
 
 // Workspace handlers
 ipcMain.handle('workspace:open-dialog', async () => {
+  // Every relative tool path, the verification gate and the terminal's cwd
+  // resolve against currentWorkspace at call time, so moving it mid-run would
+  // put the run's next write - composed from the old project's contents - into
+  // the new one, with nothing in the transcript saying the root moved.
+  if (agent.isRunActive()) {
+    if (mainWindow) {
+      dialog.showMessageBox(mainWindow, {
+        type: 'info',
+        buttons: ['OK'],
+        noLink: true,
+        title: 'Strata Code',
+        message: 'Stop the run before changing the workspace.',
+        detail: 'The agent is still running; its file writes and commands resolve against the current workspace.'
+      }).catch(() => {});
+    }
+    return null;
+  }
   const res = await dialog.showOpenDialog(mainWindow!, {
     properties: ['openDirectory'],
     defaultPath: currentWorkspace
@@ -827,8 +904,31 @@ ipcMain.handle('workspace:get-current', async () => ({
   coderModel: coderModelPath()
 }));
 
+/**
+ * A path arriving over the bridge, resolved and contained the same way the
+ * agent's own tools do it (tools.ts resolvePath/isPathAllowed). These editor
+ * channels used to take any absolute path - and `path.join` a relative one, so
+ * a `..\..\` file name escaped the workspace entirely.
+ */
+/**
+ * Files the user themselves opened in the editor this session. The agent's allowed roots are
+ * rebuilt on every workspace switch (tools.ts setWorkspace), which is right for model-chosen
+ * paths but would otherwise refuse to save a tab the user left open from the previous project.
+ */
+const openedForEdit = new Set<string>();
+
+function containedPath(filePath: string): string | null {
+  try {
+    const resolved = path.resolve(path.isAbsolute(filePath) ? filePath : path.join(currentWorkspace, filePath));
+    if (agent.tools.isPathAllowed(resolved)) return resolved;
+    return openedForEdit.has(resolved) ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
 ipcMain.handle('workspace:get-files', async (_e, dirPath?: string) => {
-  const root = dirPath || currentWorkspace;
+  const root = (dirPath ? containedPath(dirPath) : currentWorkspace) || currentWorkspace;
   const getTree = (dir: string, depth: number = 0): any[] => {
     if (depth > 3) return [];
     try {
@@ -857,24 +957,37 @@ ipcMain.handle('workspace:get-files', async (_e, dirPath?: string) => {
 // the 5 MB notice used to come back as the file's text, became the tab's
 // buffer, and one Ctrl+S wrote that single line over the real file.
 ipcMain.handle('workspace:read-file', async (_e, filePath: string) => {
+  const full = containedPath(filePath);
+  if (!full) {
+    return { ok: false, error: 'That path is outside the allowed roots.' };
+  }
   try {
-    if (!fs.existsSync(filePath)) {
+    if (!fs.existsSync(full)) {
       return { ok: false, error: 'File does not exist.' };
     }
-    const stat = fs.statSync(filePath);
+    const stat = fs.statSync(full);
     if (stat.size > 5 * 1024 * 1024) {
       return { ok: false, error: `File exceeds 5MB (${(stat.size / (1024 * 1024)).toFixed(1)}MB). Too large to display safely in editor.` };
     }
-    return { ok: true, content: fs.readFileSync(filePath, 'utf-8') };
+    const content = fs.readFileSync(full, 'utf-8');
+    // The user picked this file in the tree, so it stays saveable even after a workspace switch.
+    openedForEdit.add(full);
+    return { ok: true, content };
   } catch (err: any) {
     return { ok: false, error: err.message };
   }
 });
 
 ipcMain.handle('workspace:save-file', async (_e, filePath: string, content: string) => {
+  const blocked = requireAgreement();
+  if (blocked) return { success: false, error: blocked };
+  const full = containedPath(filePath);
+  if (!full) {
+    return { success: false, error: 'That path is outside the allowed roots.' };
+  }
   try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, content, 'utf-8');
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, 'utf-8');
     return { success: true };
   } catch (err: any) {
     return { success: false, error: err.message };
@@ -882,8 +995,13 @@ ipcMain.handle('workspace:save-file', async (_e, filePath: string, content: stri
 });
 
 ipcMain.handle('workspace:create-file', async (_e, filePath: string) => {
+  const blocked = requireAgreement();
+  if (blocked) return { success: false, error: blocked };
+  const full = containedPath(filePath);
+  if (!full) {
+    return { success: false, error: 'That path is outside the allowed roots.' };
+  }
   try {
-    const full = path.join(currentWorkspace, filePath);
     fs.mkdirSync(path.dirname(full), { recursive: true });
     if (!fs.existsSync(full)) {
       fs.writeFileSync(full, '', 'utf-8');
@@ -1175,6 +1293,24 @@ function agreementState() {
   return { text, version, accepted, acceptedAt, available: !!text };
 }
 
+/**
+ * The one gate, used by every channel that edits a file, runs a command or
+ * drives a model. It fails CLOSED: an unreadable EULA.md leaves `available`
+ * false, which the old `available && !accepted` test read as "nothing to
+ * accept" - the agreement was then never shown, never recorded, and the run
+ * proceeded. Returns the refusal text, or null when the agreement is accepted.
+ */
+function requireAgreement(): string | null {
+  const legal = agreementState();
+  if (!legal.available) {
+    return 'This build is incomplete: EULA.md is missing, so the License Agreement cannot be shown.';
+  }
+  if (!legal.accepted) {
+    return 'The License Agreement has not been accepted. Accept it to use the agent.';
+  }
+  return null;
+}
+
 ipcMain.handle('legal:get-agreement', async () => agreementState());
 
 ipcMain.handle('legal:accept', async () => {
@@ -1203,12 +1339,17 @@ ipcMain.handle('legal:decline', async () => {
 });
 
 ipcMain.handle('agent:start', async (_e, prompt: string, model: string, autoMode: boolean, taskMode: string = 'coding', editorContext?: any, images?: string[]) => {
-  const legal = agreementState();
-  if (legal.available && !legal.accepted) {
-    return { started: false, error: 'The License Agreement has not been accepted. Accept it to use the agent.' };
-  }
+  const blocked = requireAgreement();
+  if (blocked) return { started: false, error: blocked };
   if (quitting) return { started: false, error: 'Strata Code is quitting.' };
-  void agent.run(prompt, model, autoMode, taskMode, editorContext, images);
+  // The renderer sets its status to "thinking" the moment this resolves, so a throw out of run()
+  // (before the engine's own try/catch is in play) would leave the composer waiting for ever.
+  void agent.run(prompt, model, autoMode, taskMode, editorContext, images).catch((err: any) => {
+    const message = String(err?.message ?? err);
+    console.error('[Agent] run failed:', message);
+    mainWindow?.webContents.send('agent:error', { error: message });
+    mainWindow?.webContents.send('agent:status', { state: 'idle' });
+  });
   return { started: true };
 });
 
@@ -1235,6 +1376,8 @@ ipcMain.handle('system:get-info', async () => {
 
 // Inline AI Completion (Ctrl+K precision code generation) with 45s timeout
 ipcMain.handle('ai:inline-generate', async (_e, payload: { prompt: string; selectedCode: string; language: string; model: string }) => {
+  const blocked = requireAgreement();
+  if (blocked) return { success: false, error: blocked };
   const { prompt, selectedCode, language, model } = payload;
   const systemPrompt = `You are a precision code editor. The user wants you to edit or generate code in ${language}.
 Output ONLY the replacement code lines. Do NOT wrap your output in markdown codeblocks (no \`\`\`), do NOT explain or add conversational commentary. Output purely the code.`;
@@ -1280,6 +1423,11 @@ Output ONLY the replacement code lines. Do NOT wrap your output in markdown code
 
 // Interactive Terminal command runner
 ipcMain.handle('terminal:run-command', async (_e, command: string) => {
+  // Ctrl+` opens the drawer over the agreement modal and its input takes
+  // focus, so without this the first thing a user could do on a first launch
+  // was run PowerShell in the workspace with nothing accepted.
+  const blocked = requireAgreement();
+  if (blocked) return { stdout: '', stderr: blocked, exitCode: 1 };
   if (quitting) return { stdout: '', stderr: 'Strata Code is quitting.', exitCode: 1 };
   return new Promise((resolve) => {
     const isWin = process.platform === 'win32';
@@ -1332,9 +1480,13 @@ ipcMain.handle('provider:get-config', async () => {
 
 ipcMain.handle('provider:save-config', async (_e, config: any) => {
   try {
+    // Merged over what is stored, so a partial save cannot drop the rest of
+    // the settings, and validated so the renderer cannot write a key the
+    // agent never reads or a base URL off this machine.
+    const merged = { ...getStoredProviderConfig(), ...sanitizeProviderConfig(config) };
     fs.mkdirSync(path.dirname(providerConfigPath), { recursive: true });
-    fs.writeFileSync(providerConfigPath, JSON.stringify(config, null, 2), 'utf-8');
-    agent.setProviderConfig(config);
+    fs.writeFileSync(providerConfigPath, JSON.stringify(merged, null, 2), 'utf-8');
+    agent.setProviderConfig(merged);
     return { success: true };
   } catch (err: any) {
     return { success: false, error: err.message };
@@ -1358,6 +1510,12 @@ ipcMain.handle('engine:status', async (_e, force?: boolean) => {
 // model) and start the coder server.
 ipcMain.handle('engine:take-gpu', async () => {
   if (quitting) return { success: false, error: 'quitting' };
+  const blocked = requireAgreement();
+  if (blocked) return { success: false, error: blocked };
+  // includeForeign skips both the "is it ours" and the sibling-presence tests,
+  // so this would send keep_alive:0 for the very model the active run is
+  // streaming from and then load the coder onto the same card.
+  if (agent.isRunActive()) return { success: false, error: 'Stop the run before freeing the GPU.' };
   try {
     const freed = await agent.releaseOllamaVram(true);
     if (freed.length) await new Promise(r => setTimeout(r, 2500));

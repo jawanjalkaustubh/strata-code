@@ -253,15 +253,18 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
   const isBusy = status.state !== 'idle' && status.state !== 'stopped';
 
-  // Activity inspector state (Ctrl + O)
+  // Activity inspector state (Ctrl + Shift + A)
   const [isInspectorOpen, setIsInspectorOpen] = useState(false);
   const [activityHistory, setActivityHistory] = useState<LiveActivityItem[]>([]);
   const [currentThought, setCurrentThought] = useState<string>('');
 
-  // Global Ctrl + O keyboard shortcut to toggle the activity inspector
+  // Global Ctrl + Shift + A shortcut to toggle the activity inspector. It used
+  // to be Ctrl + O, which App also owns for File > Open Folder: one chord
+  // opened the inspector AND the native folder picker, and picking a folder
+  // there switched the workspace mid-run.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'o' || e.key === 'O')) {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'a' || e.key === 'A')) {
         e.preventDefault();
         setIsInspectorOpen(prev => !prev);
       }
@@ -269,6 +272,21 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
+
+  // The agent streams its reasoning on agent:thought, but nothing in the
+  // renderer subscribed, so the inspector's Model Thoughts tab and the live
+  // reasoning card were permanently empty.
+  useEffect(() => {
+    const api = (window as any).api;
+    const unsub = api?.onAgentThought?.((d: { thought?: string }) => setCurrentThought(d?.thought || ''));
+    return () => { if (typeof unsub === 'function') unsub(); };
+  }, []);
+
+  // The tab speaks of "the current turn": once the run ends there is no live
+  // chain of thought to show.
+  useEffect(() => {
+    if (!isBusy) setCurrentThought('');
+  }, [isBusy]);
 
   // Compute active tool, whether assistant has started answering, and if it's currently thinking
   const lastMsg = messages[messages.length - 1];
@@ -425,7 +443,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     const lastAt = textBeforeCursor.lastIndexOf('@');
     const textAfterCursor = input.slice(selStart);
 
-    const cleanPath = file.relPath.includes(' ') ? `"${file.relPath}"` : file.relPath;
+    // Always quoted: the agent's unquoted @tag pattern is a strict ASCII class,
+    // so a name with parentheses or an accent matched only up to that character
+    // and the file was silently attached as nothing.
+    const cleanPath = `"${file.relPath}"`;
     const newTextBefore = textBeforeCursor.slice(0, lastAt) + `@${cleanPath} `;
     const fullNewText = newTextBefore + textAfterCursor;
     setInput(fullNewText);
@@ -569,7 +590,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         </div>
 
         <div className="flex items-center space-x-1.5 flex-shrink-0">
-          {/* Live activity inspector toggle (Ctrl + O) */}
+          {/* Live activity inspector toggle (Ctrl + Shift + A) */}
           <button
             onClick={() => setIsInspectorOpen(prev => !prev)}
             className={`flex items-center space-x-1 px-2 py-0.5 rounded text-micro font-mono border transition cursor-pointer ${
@@ -577,10 +598,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                 ? 'bg-role-user-600/30 text-role-user-300 border-role-user-500/50'
                 : 'bg-studio-panel border-studio-border text-slate-400 hover:text-slate-200'
             }`}
-            title="Toggle the activity inspector (Ctrl + O)"
+            title="Toggle the activity inspector (Ctrl + Shift + A)"
           >
             <BrainCircuit size={11} className={isBusy ? 'animate-spin text-state-info-400' : 'text-role-user-400'} />
-            <span className="hidden sm:inline">Ctrl+O</span>
+            <span className="hidden sm:inline">Ctrl+Shift+A</span>
           </button>
 
           {isBusy ? (
@@ -1044,9 +1065,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                 type="button"
                 onClick={() => setIsInspectorOpen(prev => !prev)}
                 className="flex items-center space-x-1.5 px-2 py-0.5 rounded bg-black/40 hover:bg-black/60 border border-white/10 text-micro font-mono text-slate-300 hover:text-white transition cursor-pointer flex-shrink-0 ml-2"
-                title="Toggle the activity inspector (Ctrl+O)"
+                title="Toggle the activity inspector (Ctrl+Shift+A)"
               >
-                <span>Ctrl+O</span>
+                <span>Ctrl+Shift+A</span>
                 <span className="text-slate-400 font-sans hidden xs:inline">{isInspectorOpen ? 'Hide' : 'Inspect'}</span>
               </button>
             </div>
@@ -1336,7 +1357,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         </div>
       </form>
 
-      {/* Live activity inspector (Ctrl + O) */}
+      {/* Live activity inspector (Ctrl + Shift + A) */}
       <ActivityInspector
         isOpen={isInspectorOpen}
         onClose={() => setIsInspectorOpen(false)}

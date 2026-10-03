@@ -325,7 +325,14 @@ export const App: React.FC = () => {
     if (api?.restartOllamaService) {
       setIsRestartingOllama(true);
       try {
-        await api.restartOllamaService();
+        // Main refuses while a sibling Strata app is using the daemon; say so, or the button
+        // looks like it silently did nothing.
+        const res: any = await api.restartOllamaService();
+        if (res && res.success === false && res.error) {
+          setMessages(prev => [...prev, {
+            id: `err_${Date.now()}`, role: 'assistant', content: `⚠️ ${res.error}`, timestamp: new Date().toLocaleTimeString()
+          }]);
+        }
         await checkHealth();
         await refreshModels();
       } finally {
@@ -599,6 +606,29 @@ export const App: React.FC = () => {
   });
 
   const handleDeleteModel = useEventCallback(async (modelName: string) => {
+    // The family contract forbids even unloading a model a live sibling lists;
+    // deleting the blob is worse - that app's next request fails and the model
+    // has to be pulled again - so the holder is named before anything goes.
+    const sameTag = (a: string, b: string) =>
+      a.replace(/:latest$/i, '').toLowerCase() === b.replace(/:latest$/i, '').toLowerCase();
+    try {
+      const res = await api?.getEngineStatus?.(false);
+      const st = res?.status;
+      const holders = new Set<string>();
+      for (const sib of st?.siblings || []) {
+        if ((sib.models || []).some((m: string) => sameTag(m, modelName))) {
+          holders.add(`Strata ${String(sib.app).charAt(0).toUpperCase()}${String(sib.app).slice(1)}`);
+        }
+      }
+      for (const f of st?.foreignOllama || []) {
+        if (sameTag(f.name, modelName)) holders.add(f.heldBy || 'another app');
+      }
+      if (holders.size > 0 && !window.confirm(
+        `${modelName} is in use by ${Array.from(holders).join(', ')}.\n\nDelete it from disk anyway? That app's next request will fail and the model has to be downloaded again.`
+      )) return;
+    } catch {
+      // A failed probe must not block the owner's own housekeeping.
+    }
     await api?.deleteModel?.(modelName);
     await refreshModels();
   });
@@ -702,6 +732,12 @@ export const App: React.FC = () => {
       isEditorOpen: isEditorOpen
     };
 
+    // The first real status arrives only after the engine probe and any lazy
+    // coder spawn - a second or more in which the composer still read "Ready",
+    // so a second Enter aborted the run that was already starting. Main
+    // overwrites this optimistic value with the real statuses right after.
+    setStatus({ state: 'thinking' });
+
     api?.startAgent(prompt, activeModel, autoMode, taskMode, editorContext, images).then((res: any) => {
       if (res && res.started === false && res.error) {
         setMessages(prev => [...prev, {
@@ -709,7 +745,14 @@ export const App: React.FC = () => {
         }]);
         setStatus({ state: 'idle' });
       }
-    }).catch(() => {});
+    }).catch((err: any) => {
+      // Swallowing this left the user's bubble in the transcript with no
+      // reply and no error, forever.
+      setMessages(prev => [...prev, {
+        id: `err_${Date.now()}`, role: 'assistant', content: `⚠️ ${String(err?.message ?? err)}`, timestamp: new Date().toLocaleTimeString()
+      }]);
+      setStatus({ state: 'idle' });
+    });
   });
 
   const acceptAgreement = useEventCallback(async () => {

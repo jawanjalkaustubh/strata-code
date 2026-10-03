@@ -148,8 +148,10 @@ export interface CoderConfig {
   model?: string;
   /** Context window passed as -c (default 65536). */
   ctx?: number;
-  /** Port the coder listens on (default 8080). */
-  port?: number;
+  // No `port` knob: the health probe, the chat endpoint and the PID match used
+  // at shutdown all derive the port from elsewhere, so a configured port only
+  // ever produced a server nobody could see or kill. CODER_DEFAULT_PORT is the
+  // single source for the port.
   /** Extra args appended verbatim to the llama-server command line. */
   extraArgs?: string[];
 }
@@ -224,10 +226,9 @@ export const CODER_ALIAS = 'Qwen3-Coder-30B-A3B-Instruct';
  */
 export function coderServerArgs(model: string, cfg: CoderConfig = coderConfig()): string[] {
   const ctx = cfg.ctx && Number.isFinite(cfg.ctx) ? cfg.ctx : CODER_DEFAULT_CTX;
-  const port = cfg.port && Number.isFinite(cfg.port) ? cfg.port : CODER_DEFAULT_PORT;
   const args = [
     '-m', model,
-    '--port', String(port),
+    '--port', String(CODER_DEFAULT_PORT),
     '--host', '127.0.0.1',
     '-ngl', '99',
     '-c', String(ctx),

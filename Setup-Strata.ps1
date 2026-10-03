@@ -131,6 +131,28 @@ $lblAuthor.Location = New-Object System.Drawing.Point(620, 20)
 $lblAuthor.AutoSize = $true
 $headerPanel.Controls.Add($lblAuthor)
 
+# The app gates every agent run on an acceptance record keyed to a hash of EULA.md
+# (electron/main.ts), and installer\Install.ps1 shows that same file, so load it here
+# too instead of presenting a third, different legal text. The literal further down
+# stays only as the fallback for a package that ships without EULA.md; such an
+# acceptance is deliberately not recorded, because a different text was agreed to.
+$EulaPath = ""
+foreach ($candidate in @((Join-Path $SourceStrataDir "EULA.md"), (Join-Path $ScriptDir "EULA.md"))) {
+    if (-not $EulaPath -and (Test-Path $candidate)) { $EulaPath = $candidate }
+}
+$EulaText = ""
+$EulaVersion = ""
+if ($EulaPath) {
+    try {
+        $EulaText = [IO.File]::ReadAllText($EulaPath, [Text.Encoding]::UTF8)
+        $eulaSha = [Security.Cryptography.SHA256]::Create()
+        $EulaVersion = ([BitConverter]::ToString($eulaSha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($EulaText -replace "`r", "")))) -replace "-", "").ToLower().Substring(0, 16)
+    } catch {
+        $EulaText = ""
+        $EulaVersion = ""
+    }
+}
+
 # Group 1: Disclaimer & Liability Waiver
 $grpDisclaimer = New-Object System.Windows.Forms.GroupBox
 $grpDisclaimer.Text = "  1. Disclaimer & Liability Waiver (Required)  "
@@ -162,6 +184,7 @@ UNDER NO CIRCUMSTANCES SHALL THE AUTHOR, KAUSTUBH JAWANJAL, CONTRIBUTORS, OR AFF
 
 You are solely responsible for reviewing any code prior to execution or production use, maintaining adequate backups of your workspaces, and ensuring your computing environment complies with applicable security standards.
 "@
+if ($EulaText) { $txtDisclaimer.Text = $EulaText }
 $grpDisclaimer.Controls.Add($txtDisclaimer)
 
 $chkAccept = New-Object System.Windows.Forms.CheckBox
@@ -409,6 +432,31 @@ $btnInstall.Add_Click({
 
     Log-Msg "Starting Strata Code setup & initialization..." 5
 
+    # Set by any step that did not do what it claims, so the wizard cannot end with
+    # "fully installed, configured, and ready to use" over a half-finished install.
+    $setupIncomplete = $false
+
+    # Record the acceptance where the app looks for it (same record installer\Install.ps1
+    # writes), so the agreement the user just accepted is not asked for a second time.
+    # Only the real EULA.md is recorded - see the fallback note above.
+    if ($EulaVersion) {
+        try {
+            $agreementRecord = @{
+                version    = $EulaVersion
+                acceptedAt = (Get-Date).ToUniversalTime().ToString("o")
+                acceptedIn = "setup wizard (checkbox)"
+                user       = $env:USERNAME
+                machine    = $env:COMPUTERNAME
+            } | ConvertTo-Json
+            $agreementDir = Join-Path $env:APPDATA "StrataCode-v1"
+            New-Item -ItemType Directory -Path $agreementDir -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $agreementDir "agreement.json"), $agreementRecord, (New-Object Text.UTF8Encoding($false)))
+            Log-Msg "Agreement version $EulaVersion accepted and recorded." 8
+        } catch {
+            Log-Msg "Notice: could not record the agreement acceptance: $_"
+        }
+    }
+
     # Step 1: Destination Folder Validation & Copying
     Log-Msg "[1/5] Validating destination directory: $dest" 10
     if (-not (Test-Path $dest)) {
@@ -442,7 +490,9 @@ $btnInstall.Add_Click({
             }
             Log-Msg "Strata Code application files ready at: $dest" 35
         } catch {
-            Log-Msg "Notice during file copy: $_"
+            Log-Msg "ERROR during file copy: $_"
+            Log-Msg "The destination is missing application files; the install is not usable as it stands."
+            $setupIncomplete = $true
         }
     } else {
         Log-Msg "Operating in in-place directory: $dest" 35
@@ -466,6 +516,8 @@ $btnInstall.Add_Click({
         $tempInstaller = Join-Path $env:TEMP "OllamaSetup.exe"
 
         try {
+            # Windows PowerShell 5.1 still defaults to SSL3/TLS1.0, which ollama.com rejects.
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
             # Use System.Net.Http.HttpClient or WebClient
             $wc = New-Object System.Net.WebClient
             $wc.DownloadFile($installerUrl, $tempInstaller)
@@ -491,16 +543,18 @@ $btnInstall.Add_Click({
     Log-Msg "[3/5] Checking Ollama API service (port 11434)..." 65
     $serviceRunning = $false
     try {
-        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:11434/api/tags" -UseBasicParsing -TimeoutSec 3 -ErrorAction SilentlyContinue
+        # Generous timeout: a daemon busy loading a multi-GB model for a sibling app can
+        # take seconds to answer, and treating that as "not running" starts a second serve.
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:11434/api/tags" -UseBasicParsing -TimeoutSec 15 -ErrorAction SilentlyContinue
         if ($resp.StatusCode -eq 200) { $serviceRunning = $true }
     } catch {}
 
     if (-not $serviceRunning) {
         Log-Msg "Ollama service is not running. Starting 'ollama serve' in background..." 70
         if ($ollamaExe -and (Test-Path $ollamaExe)) {
-            # Clear any hung or zombie processes holding port 11434
-            Stop-Process -Name ollama -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 800
+            # Never kill ollama.exe here: the daemon is shared with the other Strata apps
+            # and a probe that did not answer in time means busy far more often than hung.
+            # A second serve on an occupied port just exits, so starting is enough.
             Start-Process -FilePath $ollamaExe -ArgumentList "serve" -WindowStyle Hidden
             Start-Sleep -Seconds 3
             try {
@@ -558,9 +612,18 @@ $btnInstall.Add_Click({
                         }
                         [System.Windows.Forms.Application]::DoEvents()
                     }
-                    Log-Msg "Model '$modelToPull' successfully pulled!" 88
+                    # ollama pull reports failures (no disk space, no network, unknown tag)
+                    # only through its exit code, so the success line has to wait for it.
+                    $p.WaitForExit()
+                    if ($p.ExitCode -eq 0) {
+                        Log-Msg "Model '$modelToPull' successfully pulled!" 88
+                    } else {
+                        Log-Msg "ERROR: 'ollama pull $modelToPull' failed (exit code $($p.ExitCode)). The model is NOT installed."
+                        $setupIncomplete = $true
+                    }
                 } catch {
-                    Log-Msg "Warning during model pull: $_"
+                    Log-Msg "ERROR during model pull: $_"
+                    $setupIncomplete = $true
                 }
             } else {
                 Log-Msg "Please run 'ollama pull $modelToPull' in your terminal after installation." 88
@@ -620,12 +683,21 @@ $btnInstall.Add_Click({
     }
 
     Log-Msg "========================================================" 100
-    Log-Msg "🎉 Strata Code setup is complete and fully initialized!" 100
-    Log-Msg "You can launch Strata Code below or from your Desktop." 100
+    if ($setupIncomplete) {
+        Log-Msg "Setup finished with errors - Strata Code is NOT fully installed." 100
+        Log-Msg "Read the log above, fix what failed, then run this setup again." 100
+    } else {
+        Log-Msg "🎉 Strata Code setup is complete and fully initialized!" 100
+        Log-Msg "You can launch Strata Code below or from your Desktop." 100
+    }
 
     $btnLaunch.Enabled = $true
     $btnLaunch.Focus()
-    [System.Windows.Forms.MessageBox]::Show("Strata Code is fully installed, configured, and ready to use!`r`n`r`nClick 'Launch Strata Code' to start your autonomous local studio.", "Setup Complete", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    if ($setupIncomplete) {
+        [System.Windows.Forms.MessageBox]::Show("Setup finished with errors, so Strata Code is not fully installed.`r`n`r`nSee the setup log for the step that failed, fix it and run this setup again.", "Setup Incomplete", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+    } else {
+        [System.Windows.Forms.MessageBox]::Show("Strata Code is fully installed, configured, and ready to use!`r`n`r`nClick 'Launch Strata Code' to start your autonomous local studio.", "Setup Complete", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    }
 })
 
 # Display Form Dialog
