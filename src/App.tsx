@@ -13,6 +13,10 @@ import {
 } from './types';
 import { STRATA_ICON } from './assets/logo';
 import { useEventCallback } from './hooks';
+import { GENERAL_MODEL_GGUF, GENERAL_MODEL_MLX, defaultGeneralModel } from './general-model';
+
+const PLATFORM: string = (window as any).api?.platform || '';
+const DEFAULT_GENERAL = defaultGeneralModel(PLATFORM);
 
 export const App: React.FC = () => {
   const api = (window as any).api;
@@ -53,9 +57,9 @@ export const App: React.FC = () => {
     if (saved && !saved.includes('gemini') && !saved.includes('hybrid')) {
       return saved;
     }
-    return 'qwen3.8:27b';
+    return DEFAULT_GENERAL;
   });
-  const [models, setModels] = useState<string[]>(['Qwen3-Coder-30B-A3B-Instruct', 'qwen3.8:27b']);
+  const [models, setModels] = useState<string[]>(['Qwen3-Coder-30B-A3B-Instruct', DEFAULT_GENERAL]);
   const [modelDetails, setModelDetails] = useState<OllamaModelDetail[]>([]);
   const [pullProgress, setPullProgress] = useState<PullProgressData | null>(null);
   const [isModelManagerOpen, setIsModelManagerOpen] = useState<boolean>(false);
@@ -272,8 +276,21 @@ export const App: React.FC = () => {
           return fallback;
         });
         setGeneralModel(prev => {
+          // Once per install on a Mac with the MLX build pulled (2026-10-15): the general slot moves to it,
+          // whatever it held. Later picks are the user's and stay.
+          if (PLATFORM === 'darwin' && m.includes(GENERAL_MODEL_MLX) && !localStorage.getItem('strata_general_model_mlx_v1')) {
+            localStorage.setItem('strata_general_model_mlx_v1', '1');
+            localStorage.setItem('strata_general_model', GENERAL_MODEL_MLX);
+            return GENERAL_MODEL_MLX;
+          }
           if (m.includes(prev)) return prev;
-          const fallback = m.find((name: string) => !name.toLowerCase().includes('coder') && !isNonChat(name))
+          // The GGUF build replaced by the MLX one on this Mac: follow it rather than any other installed model.
+          if (prev === GENERAL_MODEL_GGUF && m.includes(GENERAL_MODEL_MLX)) {
+            localStorage.setItem('strata_general_model', GENERAL_MODEL_MLX);
+            return GENERAL_MODEL_MLX;
+          }
+          const fallback = (m.includes(DEFAULT_GENERAL) ? DEFAULT_GENERAL : undefined)
+            || m.find((name: string) => !name.toLowerCase().includes('coder') && !isNonChat(name))
             || m.find((name: string) => !name.toLowerCase().includes('coder'))
             || m[0];
           localStorage.setItem('strata_general_model', fallback);

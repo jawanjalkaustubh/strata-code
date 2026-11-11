@@ -6,7 +6,7 @@
 #  does on Windows:
 #    1. checks the chip and unified memory
 #    2. installs Node, Ollama and llama.cpp with Homebrew (and Homebrew itself)
-#    3. pulls the general model (qwen3.8:27b, ~18 GB) into Ollama
+#    3. pulls the general model (qwen3.8:27b-mlx on 40 GB+, else qwen3.8:27b; ~18 GB) into Ollama
 #    4. downloads the coder GGUF (~19-25 GB) into the Strata data dir
 #    5. writes coder-config.json with a context size that fits this machine
 #    6. installs the app's npm dependencies and builds it
@@ -127,7 +127,7 @@ if [ "$CODER" = "Q4_K_M" ] && [ "$MEM_GB" -lt 32 ]; then
 fi
 
 if [ "$GENERAL" = "auto" ]; then
-  if [ "$MEM_GB" -ge 32 ]; then GENERAL="qwen3.8:27b"; else GENERAL="qwen3:8b"; fi
+  if [ "$MEM_GB" -ge 40 ]; then GENERAL="qwen3.8:27b-mlx"; elif [ "$MEM_GB" -ge 32 ]; then GENERAL="qwen3.8:27b"; else GENERAL="qwen3:8b"; fi
 fi
 [ "$GENERAL" != "none" ] && log "General model (Ollama): $GENERAL"
 

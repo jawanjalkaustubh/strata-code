@@ -155,6 +155,7 @@ export function appLabel(app: string): string {
     case 'code': return 'Strata Code';
     case 'video': return 'Strata Video';
     case 'tune': return 'Strata Tune';
+    case 'resolve': return 'Resolve Local AI';
     default: return `Strata ${app}`;
   }
 }

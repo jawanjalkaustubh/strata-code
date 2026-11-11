@@ -15,13 +15,18 @@ import { execFile, spawn } from 'child_process';
 import { liveSessionPath, coderModelPath as resolveCoderModelPath } from './paths';
 import { readSiblingPresence, siblingsHolding, writePresence, normalizeModelName, appLabel, PresenceRecord } from './presence';
 import { killTrackedChildren } from './children';
+import { defaultGeneralModel } from '../src/general-model';
+
+/** The general model this platform runs when no slot names one (src/general-model.ts). */
+const DEFAULT_GENERAL = defaultGeneralModel(process.platform, os.totalmem());
 
 /**
  * Ollama context length for every request this app makes (chat, retry, inline completion). Ollama restarts the
  * model's runner whenever `num_ctx` differs from the resident one, so this MUST equal Strata Photo's NUM_CTX
- * (strata-photo/electron/agent/providers/ollama.ts, 32768): both apps use qwen3.8:27b, and with one value a
- * Photo -> Code -> Photo window switch reuses the loaded runner instead of reloading 17 GB of weights.
- * Measured 2026-09-15: qwen3.8:27b resident at 32 K = 17.5 GB (its hybrid attention keeps the KV cache small).
+ * (strata-photo/electron/agent/providers/ollama.ts, 32768): both apps use the same general model (qwen3.8:27b, its
+ * MLX build on a Mac; src/general-model.ts), and with one value a Photo -> Code -> Photo window switch reuses the
+ * loaded runner instead of reloading the weights. Measured: the GGUF build resident at 32 K = 17.5 GB (2026-09-15),
+ * the MLX build 17 GB loaded and up to 28 GB after a long tool session (2026-10-15).
  */
 export const OLLAMA_NUM_CTX = 32768;
 
@@ -172,7 +177,7 @@ export class AgentEngine {
   setProviderConfig(config: ProviderConfig) {
     this.providerConfig = config || {
       activeProvider: 'ollama',
-      generalModel: 'qwen3.8:27b',
+      generalModel: DEFAULT_GENERAL,
       codingModel: 'Qwen3-Coder-30B-A3B-Instruct'
     };
   }
@@ -1660,7 +1665,7 @@ export class AgentEngine {
     // on hidden reasoning before every worker tool call - and the old code
     // never read `message.thinking`, so the user saw a silent stall. Worker
     // turns get think:false; a caller asks for it explicitly when it wants it.
-    const thinkCapable = await this.ollamaSupportsThinking(model || 'qwen3.8:27b');
+    const thinkCapable = await this.ollamaSupportsThinking(model || DEFAULT_GENERAL);
     const think: boolean | undefined = thinkCapable ? (extra.think === true) : undefined;
     // Pinned, NOT adaptive, and shared with Strata Photo (OLLAMA_NUM_CTX). Ollama reloads the model from
     // scratch whenever `num_ctx` changes between requests: alternating 8192/16384 across turns used to cost a
@@ -1668,7 +1673,7 @@ export class AgentEngine {
     // History is pruned to a 9K budget, so 32768 always fits.
     const numCtx = OLLAMA_NUM_CTX;
 
-    const cleanModelName = (model || 'qwen3.8:27b').trim().toLowerCase();
+    const cleanModelName = (model || DEFAULT_GENERAL).trim().toLowerCase();
     const isKnownNonTool = AgentEngine.nonToolModels.has(cleanModelName) || AgentEngine.nonToolModels.has(cleanModelName.split(':')[0]);
     const useTools = useToolsParam && !isKnownNonTool;
     const formattedOllamaMessages = this.formatOllamaMessages(safeMessages);
@@ -1682,7 +1687,7 @@ export class AgentEngine {
     }
 
     const payload: any = {
-      model: model || 'qwen3.8:27b',
+      model: model || DEFAULT_GENERAL,
       messages: formattedOllamaMessages,
       stream: true,
       // One family-wide value on every request (see OLLAMA_KEEP_ALIVE). The
@@ -2130,7 +2135,7 @@ WORKING METHOD (follow exactly):
 
     const activeProvider = this.providerConfig?.activeProvider || 'ollama';
     const codingModel = this.providerConfig.codingModel || 'qwen2.5-coder:32b';
-    const generalModel = this.providerConfig.generalModel || 'qwen3.8:27b';
+    const generalModel = this.providerConfig.generalModel || DEFAULT_GENERAL;
     // A slot saved by an older build may still name the removed dual-brain mode or a cloud
     // model; such a run goes to the slot model for its task mode.
     const legacyModel = model === 'hybrid' || model.startsWith('hybrid:') || model.startsWith('gemini');

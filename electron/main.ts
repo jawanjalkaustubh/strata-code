@@ -6,6 +6,7 @@ import { exec, execFile, execSync, spawn, ChildProcess } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createHash } from 'crypto';
 import { AgentEngine, OLLAMA_NUM_CTX, OLLAMA_KEEP_ALIVE } from './agent';
+import { defaultGeneralModel } from '../src/general-model';
 import {
   coderServerExe, coderServerArgs, coderModelPath, coderConfig, defaultWorkspace, rememberWorkspace, runtimeDir, modelsDir, installRoot,
   ensureUnixPath, whichSync, CODER_SERVER_BINARY, IS_WIN, IS_MAC
@@ -318,7 +319,7 @@ function getStoredProviderConfig() {
   } catch {}
   return {
     activeProvider: 'ollama',
-    generalModel: 'qwen3.8:27b',
+    generalModel: defaultGeneralModel(process.platform, os.totalmem()),
     codingModel: 'Qwen3-Coder-30B-A3B-Instruct'
   };
 }
@@ -927,7 +928,7 @@ ipcMain.handle('ollama:get-models', async () => {
   } catch {}
 
   if (modelsList.length === 0) {
-    modelsList.push('Qwen3-Coder-30B-A3B-Instruct', 'qwen3.8:27b');
+    modelsList.push('Qwen3-Coder-30B-A3B-Instruct', defaultGeneralModel(process.platform, os.totalmem()));
   }
   return modelsList;
 });
@@ -1281,7 +1282,7 @@ Output ONLY the replacement code lines. Do NOT wrap your output in markdown code
     : `Instruction: ${prompt}\n\nTarget Language: ${language}`;
 
   try {
-    const targetModel = model || 'qwen3.8:27b';
+    const targetModel = model || defaultGeneralModel(process.platform, os.totalmem());
     // Ownership recorded at send time; presence file updated for siblings.
     agent.noteOllamaLoad(targetModel);
     const res = await fetch('http://127.0.0.1:11434/api/generate', {
