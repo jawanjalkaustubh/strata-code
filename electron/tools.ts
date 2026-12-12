@@ -39,7 +39,7 @@ const SEARCHABLE_EXT = new Set([
   'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'json', 'css', 'scss', 'less', 'html', 'htm', 'md', 'mdx',
   'py', 'rs', 'go', 'cs', 'java', 'kt', 'swift', 'ps1', 'psm1', 'bat', 'cmd', 'sh', 'yaml', 'yml',
   'toml', 'ini', 'cfg', 'txt', 'sql', 'vue', 'svelte', 'xml', 'graphql', 'proto', 'c', 'h', 'cpp',
-  'hpp', 'cc', 'env', 'lua', 'rb', 'php', 'vbs'
+  'hpp', 'cc', 'lua', 'rb', 'php', 'vbs'
 ]);
 
 export class PathNotAllowedError extends Error {
@@ -643,6 +643,9 @@ export class ToolExecutor {
         if (!SEARCHABLE_EXT.has(ext)) continue;
         // Logs and transcripts match everything and teach the model nothing.
         if (/\.(min\.js|min\.css|map|log)$|package-lock\.json$|\.lock$|-live-session\.md$|\.bak(-[\w-]+)?$/i.test(e.name)) continue;
+        // .env files hold secrets; a match would go verbatim into the model
+        // context and the transcript.
+        if (/^\.env(\.|$)/i.test(e.name)) continue;
         const rel = path.relative(this.workspaceDir, full).replace(/\\/g, '/');
         if (globRe && !globRe.test(rel)) continue;
         scanFile(full, rel);
@@ -672,14 +675,6 @@ export class ToolExecutor {
   }
 
   async runCommand(command: string, timeoutMs: number = 60000): Promise<ToolResult> {
-    // The shell inherits the workspace as cwd; refuse to run at all if the
-    // workspace itself has drifted outside the allowed roots.
-    if (!this.isPathAllowed(this.workspaceDir)) {
-      return {
-        success: false,
-        output: `Refusing to run commands: workspace "${this.workspaceDir}" is outside the allowed roots (${this.allowedRoots.join(', ')}).`
-      };
-    }
     if (!command || !command.trim()) {
       return { success: false, output: 'run_command requires a non-empty command.' };
     }

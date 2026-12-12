@@ -110,7 +110,7 @@ export const ActivityInspector: React.FC<ActivityInspectorProps> = ({
             </div>
             <p className="text-micro text-slate-400 font-mono truncate">
               {providerName} • <strong className="text-slate-300">{activeModel}</strong>
-              {status.turn ? ` • Turn ${status.turn}/25` : ''}
+              {status.turn ? ` • Turn ${status.turn}` : ''}
             </p>
           </div>
         </div>

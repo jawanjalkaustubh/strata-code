@@ -1,13 +1,13 @@
 # Strata Code - Architecture & System Documentation
 
-> **Strata Code** is a best-in-class, standalone desktop AI Coding IDE inspired by Cursor, Google Antigravity, and Claude Code CLI, tailored specifically for local Ollama LLMs and hardware-accelerated with dynamic multi-tier GPU detection (NVIDIA GeForce RTX 5090 / 40-series / AMD Radeon / Intel Arc), plus native cloud fallbacks (Anthropic Claude 3.7 / 3.5, DeepSeek, OpenRouter).
+> **Strata Code** is a best-in-class, standalone desktop AI Coding IDE inspired by Cursor, Google Antigravity, and Claude Code CLI, tailored specifically for local Ollama LLMs and hardware-accelerated with dynamic multi-tier GPU detection (NVIDIA GeForce RTX 5090 / 40-series / AMD Radeon / Intel Arc). There are no cloud providers: every model call goes to a local server on `127.0.0.1`.
 >
 > **Creator & Developer:** Built by **Kaustubh Jawanjal**  
 > **Primary Working Directory:** `D:\AntiGravity\strata`  
 > **Setup Launcher:** `D:\AntiGravity\Setup-Strata.bat`  
 > **Distributable Archive:** `D:\AntiGravity\Strata-Code-Windows-x64.zip` (159 MB)  
 > **Backup & Archive Path:** `C:\AI_dev\projects\strata`  
-> **Active Default Model:** `qwen2.5-coder:32b` via Ollama (`http://127.0.0.1:11434`)
+> **Active Default Models:** `qwen3.8:27b` (general) via Ollama (`http://127.0.0.1:11434`) and `Qwen3-Coder-30B-A3B-Instruct` (coding) via a llama-server the app spawns itself on `http://127.0.0.1:8080` (see the coder lifecycle comment in `electron/main.ts`)
 
 ---
 
@@ -16,7 +16,7 @@
 The name **Strata Code** represents:
 1. **Layers of Deep Intelligence**: In geology, *strata* are rich, sedimentary layers formed over time. In Strata Code, it reflects the architectural layers of modern autonomous AI: from the silicon hardware layer (GPU VRAM offloading) and Ollama inference runtime up to autonomous agent planning, Monaco diff execution, and interactive terminal control.
 2. **Visual Emblem**: The custom 3D isometric layered mark showcases ascending tiers of deep cobalt, cyan, and vivid teal, signifying clarity, speed, and precision.
-3. **True Local Sovereignty with Cloud Flexibility**: While prioritizing 100% offline local privacy with zero telemetry, Strata Code provides seamless cloud API fallbacks so that developers never hit a wall when tokens or quotas are constrained.
+3. **True Local Sovereignty**: 100% offline local privacy with zero telemetry; there are no cloud API providers or fallbacks.
 
 ---
 
@@ -35,13 +35,12 @@ D:\AntiGravity/
     │   └── index.html          # Production entry point with inlined preloader
     ├── dist-electron/          # Compiled Electron main process & preload
     │   ├── main.js             # Bundled Electron main process
-    │   ├── preload.cjs         # CommonJS context bridge for Electron
-    │   └── preload.js          # ES Module preload artifact
+    │   └── preload.cjs         # CommonJS context bridge (copied from electron/ by the build script)
     ├── electron/               # Electron Main Process Source (TypeScript)
-    │   ├── agent.ts            # Multi-provider agent engine (Ollama, Claude, DeepSeek, OpenRouter)
+    │   ├── agent.ts            # Local agent engine (Ollama general model, llama-server coder; one model per turn)
     │   ├── main.ts             # App lifecycle, dynamic hardware detector, provider IPC & shields
     │   ├── preload.cjs         # ContextBridge exposing window.api to React
-    │   ├── preload.ts          # TypeScript source for preload definitions
+    │   ├── preload.ts          # Deprecated stub: not built, shipped or loaded (preload.cjs is the real preload)
     │   └── tools.ts            # 5 workspace tools with CRLF normalization & safe execution
     ├── src/                    # React 18 Frontend Source (TypeScript + Tailwind)
     │   ├── assets/             # High-res logos & inlined base64 constants
@@ -53,7 +52,7 @@ D:\AntiGravity/
     │   │   ├── ClaudeCodeInspector.tsx # Ctrl+O Inspector: live thoughts, execution timeline, tool logs
     │   │   ├── CodeEditor.tsx  # Monaco Editor: multi-tab, DiffEditor, Ctrl+K Inline AI
     │   │   ├── FileTree.tsx    # Workspace explorer with resizable width
-    │   │   ├── ModelManagerModal.tsx # In-app Ollama library & Cloud Quota Fallbacks
+    │   │   ├── ModelManagerModal.tsx # In-app Ollama library & model downloads
     │   │   ├── TerminalDrawer.tsx # Integrated interactive PowerShell terminal console
     │   │   └── TitleBar.tsx    # Custom frameless title bar, dynamic GPU badge, split view toggle
     │   ├── App.tsx             # Application state, global shortcuts, split drag resizers
@@ -83,7 +82,7 @@ D:\AntiGravity/
   - `● Searching: "fetchModels"`
 - **Live Inspector Drawer (<kbd>Ctrl</kbd>+<kbd>O</kbd>)**: Pressing <kbd>Ctrl</kbd>+<kbd>O</kbd> slides open an inspection drawer:
   1. **Execution Timeline**: Complete step-by-step audit of the current turn with latencies, tool parameters, and status indicators.
-  2. **Model Thoughts (Chain-of-Thought)**: Streams live `<think>` tokens from Qwen, Claude 3.7 Sonnet, or DeepSeek R1 before file changes occur.
+  2. **Model Thoughts (Chain-of-Thought)**: Streams live `<think>` tokens from the local model before file changes occur.
   3. **Tool Invocations & Diffs**: In-depth inspection of tool calls with syntax-highlighted diffs and raw command outputs.
   4. **Raw Transcript**: 1-click JSON export.
 
@@ -91,13 +90,9 @@ D:\AntiGravity/
 - **Placement**: Clean square icon button positioned directly to the **left of the chat input textarea**.
 - **Action**: Resets agent context and conversation history with a single click.
 
-### 3.3 Multi-Model Provider & Quota Protection Engine
-- **Local Ollama (Default)**: 100% Free, unlimited tokens, zero quota limits powered by your local GPU (`qwen2.5-coder:32b`, `llama3.3:70b`, `deepseek-coder-v2`).
-- **Cloud Fallbacks**:
-  - **Anthropic Claude API**: `claude-3-7-sonnet` (with live thinking tokens), `claude-3-5-sonnet`, `claude-3-5-haiku`
-  - **DeepSeek API**: `deepseek-coder`, `deepseek-chat`, `deepseek-reasoner` (R1)
-  - **OpenRouter API**: Unified gateway to 100+ models with prepaid tokens
-- **Automatic Quota Fallback**: If a cloud provider returns HTTP 429 (Rate Limit / Quota Exceeded), Strata Code automatically falls back to your local Ollama model (`qwen2.5-coder:32b`) so work continues without interruption.
+### 3.3 Local Model Providers
+- **Local only**: 100% free, unlimited tokens, zero quota limits, powered by your local GPU. One local model runs each turn: the general model (`qwen3.8:27b`) via Ollama, or the coder (`Qwen3-Coder-30B-A3B-Instruct`) via the llama-server on port 8080.
+- **No cloud providers**: there are no cloud API providers and no cloud fallback.
 
 ### 3.4 1-Click Distributable Setup Wizard
 - **Automated Environment**: Packaged into `Strata-Code-Windows-x64.zip` (159 MB).
@@ -105,7 +100,7 @@ D:\AntiGravity/
   - Prominent liability waiver naming author Kaustubh Jawanjal with required acceptance.
   - Native Windows **Browse...** folder picker for custom installation paths.
   - Automatic Ollama installer download and background service initialization.
-  - Hardware-aware model selection defaulting to `qwen2.5-coder:32b` on 24GB+ VRAM systems.
+  - Hardware-aware model selection (`installer/Install.ps1`): `qwen3.8:27b` via Ollama, plus the Qwen3-Coder-30B-A3B-Instruct GGUF at Q6_K on 28 GB+ VRAM, Q4_K_M below that.
   - Desktop & Start Menu shortcut generation (`assets/strata.ico`).
 
 ### 3.5 Dynamic Hardware Generalization Layer
@@ -183,7 +178,8 @@ npm run build
 ### Launching Strata Code:
 - **Option A (Desktop Shortcut)**: Double-click **`Strata Code`** on the Desktop.
 - **Option B (Silent VBS Launcher)**: Run `wscript.exe run-strata-code.vbs` (starts invisibly with 0 command prompt windows).
-- **Option C (Batch Launcher)**: Run `run-strata-code.bat` (launches `node_modules/electron/dist/electron.exe` standalone).
+- **Option C (Batch Launcher)**: Run `run-strata-code.bat` (installs dependencies and builds on first run, then launches `node_modules/electron/dist/electron.exe` standalone).
+- **macOS**: run `run-strata-code.command` (installs dependencies and builds on first run); setup and shortcuts are in `MACOS.md`.
 
 ---
 

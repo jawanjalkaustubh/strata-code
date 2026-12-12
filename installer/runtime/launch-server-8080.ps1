@@ -3,9 +3,10 @@
  STRATA CODE - CODER SERVER LAUNCHER (PORT 8080)
  Runs the bundled llama.cpp server on the Qwen3-Coder GGUF.
 
- Normally started by Strata Code itself (electron/main.ts), which passes the
- model path and context size chosen by the installer. Can also be run by hand:
-   .\launch-server-8080.ps1                       # first GGUF in ..\..\models
+ For manual use only: Strata Code spawns llama-server.exe directly
+ (electron/main.ts) and does not run this script. Model and context default to
+ ..\coder-config.json (written by the installer), like the app:
+   .\launch-server-8080.ps1                       # configured GGUF, else largest in ..\..\models
    .\launch-server-8080.ps1 -Ctx 32768            # smaller KV cache
    .\launch-server-8080.ps1 -Model D:\x\y.gguf
 
@@ -29,6 +30,21 @@ param(
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ModelsDir = Join-Path (Split-Path -Parent (Split-Path -Parent $ScriptDir)) "models"
+
+# Defaults from the installer's coder-config.json; explicit -Model / -Ctx win.
+$CfgPath = Join-Path (Split-Path -Parent $ScriptDir) "coder-config.json"
+if (Test-Path $CfgPath) {
+    try {
+        $cfg = Get-Content $CfgPath -Raw | ConvertFrom-Json
+        if (-not $Model -and $cfg.model) {
+            $candidate = if ([IO.Path]::IsPathRooted($cfg.model)) { $cfg.model } else { Join-Path $ModelsDir $cfg.model }
+            if (Test-Path $candidate) { $Model = $candidate }
+        }
+        if (-not $PSBoundParameters.ContainsKey('Ctx') -and $cfg.ctx) { $Ctx = [int]$cfg.ctx }
+    } catch {
+        Write-Host "[Warn] Could not read $CfgPath; using built-in defaults." -ForegroundColor Yellow
+    }
+}
 
 if (-not $Model) {
     $found = Get-ChildItem (Join-Path $ModelsDir "*.gguf") -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1

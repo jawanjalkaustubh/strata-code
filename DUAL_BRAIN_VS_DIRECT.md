@@ -1,5 +1,7 @@
 # Dual Brain vs Direct Execution Analysis
 
+> **Superseded 2026-09-20 (commit 7bb8574, "Remove the dual-brain (hybrid) mode: one local model per turn").** The engine now runs a single local worker loop; there is no architect, blueprint or review phase. Kept for history; see ARCHITECTURE.md.
+
 ## Overview
 This document analyzes the performance and effectiveness of the Local Dual-Brain architecture compared to direct model execution in the Strata Code IDE.
 

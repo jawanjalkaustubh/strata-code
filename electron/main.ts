@@ -412,9 +412,11 @@ function createWindow() {
   agent.setSender(mainWindow.webContents);
   const win = mainWindow;
 
-  // Prevent external links from hijacking window; open in system browser
+  // Prevent external links from hijacking window; open in system browser.
+  // http(s) only, like the open-external IPC: file:// or a custom protocol
+  // would go straight to the OS shell.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
 
@@ -528,6 +530,11 @@ process.on('uncaughtException', (err: any) => {
     return;
   }
   console.error('[Main Process Exception]', err);
+});
+// Fire-and-forget promises (idle stop, coder exit) would otherwise reject with
+// no trace at all.
+process.on('unhandledRejection', (reason: any) => {
+  console.error('[Main Process Unhandled Rejection]', reason);
 });
 
 // =============================================================================
@@ -1115,8 +1122,11 @@ ipcMain.handle('ollama:pull-model', async (event, modelName: string) => {
   if (pullAbortController) {
     pullAbortController.abort();
   }
-  pullAbortController = new AbortController();
-  const signal = pullAbortController.signal;
+  // Scoped to this invocation: an older pull's finally must not null out a
+  // newer pull's controller, or ollama:cancel-pull would do nothing.
+  const mine = new AbortController();
+  pullAbortController = mine;
+  const signal = mine.signal;
 
   try {
     // Pre-flight health check to give instantaneous actionable feedback if daemon is down
@@ -1226,7 +1236,7 @@ ipcMain.handle('ollama:pull-model', async (event, modelName: string) => {
     });
     return { success: false, error: err.message };
   } finally {
-    pullAbortController = null;
+    if (pullAbortController === mine) pullAbortController = null;
   }
 });
 

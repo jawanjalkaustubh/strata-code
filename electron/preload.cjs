@@ -83,11 +83,6 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('agent:error', handler);
     return () => ipcRenderer.removeListener('agent:error', handler);
   },
-  onMessageAdded: (callback) => {
-    const handler = (_e, msg) => callback(msg);
-    ipcRenderer.on('agent:message-added', handler);
-    return () => ipcRenderer.removeListener('agent:message-added', handler);
-  },
   onAgentThought: (callback) => {
     const handler = (_e, data) => callback(data);
     ipcRenderer.on('agent:thought', handler);

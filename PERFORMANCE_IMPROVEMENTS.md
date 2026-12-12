@@ -2,6 +2,8 @@
 
 ## 1. Monaco Editor Optimization
 
+> **Status:** already applied: `src/components/CodeEditor.tsx` sets `scrollBeyondLastLine: false` and `renderLineHighlight: 'none'` on both editors and `wordBasedSuggestions: 'off'` on the main editor.
+
 ### Current Configuration
 The Monaco editor is initialized with default settings that may not be optimized for large files or high-performance scenarios.
 

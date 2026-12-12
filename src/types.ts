@@ -23,7 +23,7 @@ export interface ChatMessage {
   taskMode?: TaskMode;
   tools?: ToolCallItem[];
   timestamp: string;
-  senderModelType?: 'online' | 'offline' | 'user';
+  senderModelType?: 'local' | 'user';
   senderRole?: 'worker' | 'user';
   senderName?: string;
   addressedTo?: string;

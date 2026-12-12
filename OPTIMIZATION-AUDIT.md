@@ -131,7 +131,7 @@ Added:
 
 `resolvePath` returned any absolute path unchanged and relative paths could `..` out — an autonomous run could write anywhere the Electron process had rights.
 
-Now enforced against an allow-list (`DEFAULT_ALLOWED_ROOTS = ['D:\AntiGravity', 'C:\AI_dev']`), plus whatever workspace is currently open, so opening a project elsewhere still works. Containment uses `path.relative`, not `startsWith` — `C:\AI_dev_evil` and `D:\AntiGravityOther` are correctly **blocked** as prefix-collision siblings, while all three mirror paths stay writable. Violations return a normal failed `ToolResult` the model can read and correct, rather than throwing. `run_command` additionally refuses to execute if the workspace itself has drifted outside the roots.
+Now enforced against an allow-list (`DEFAULT_ALLOWED_ROOTS = ['D:\AntiGravity', 'C:\AI_dev']`), plus whatever workspace is currently open, so opening a project elsewhere still works. Containment uses `path.relative`, not `startsWith` — `C:\AI_dev_evil` and `D:\AntiGravityOther` are correctly **blocked** as prefix-collision siblings, while all three mirror paths stay writable. Violations return a normal failed `ToolResult` the model can read and correct, rather than throwing. `run_command` is not path-contained: the allow-list governs the file tools only. (A guard that refused `run_command` when the workspace drifted outside the roots was removed: the open workspace is always a root, so it could never fire.)
 
 *Verified: 13 path cases, including traversal, absolute system paths, normalized `..` escapes, and prefix collisions.*
 
@@ -345,6 +345,8 @@ Final state: 32 unit tests passing, `npm run typecheck` clean, `npm run build` c
 ---
 
 ## Part 8 — Startup hang and blank window (applied 2026-09-10)
+
+> **Superseded in part (Part 10 and later):** the coder llama-server is no longer started through a `cmd /c start ... powershell` wrapper; `electron/main.ts` spawns `llama-server` directly as a child process (see its CODER SERVER LIFECYCLE comment). It is also no longer started 3 s after `did-finish-load` by default: it starts on the first coding prompt, and the launch-time start happens only with `coderAutoStart: true` in provider-config.json.
 
 Reported after the Part 7 build: *"the app doesn't open, it's hanged"*, then *"it loads but it's a blank window"*. Three separate causes, all in startup code, two of them latent from the previous session's status-bar and render-performance work that had never been built until now.
 

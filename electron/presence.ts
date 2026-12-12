@@ -83,7 +83,10 @@ export function writePresence(models: Iterable<string>): void {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(tmp, JSON.stringify(record, null, 2), 'utf-8');
     fs.renameSync(tmp, file);
-  } catch {
+  } catch (err) {
+    // Presence is the only thing stopping a sibling from unloading our model,
+    // so a failed write must at least leave a trace.
+    console.warn('[Presence] write failed', err);
     try { fs.unlinkSync(tmp); } catch {}
   }
 }
@@ -104,7 +107,7 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
-/** Live sibling apps (never ourselves). Stale files - dead pid, unparsable - are unlinked. */
+/** Live sibling apps (never ourselves). Stale files (dead pid) are unlinked; unparsable ones are skipped. */
 export function readSiblingPresence(): PresenceRecord[] {
   const dir = presenceDir();
   let names: string[] = [];
@@ -125,10 +128,10 @@ export function readSiblingPresence(): PresenceRecord[] {
         };
       }
     } catch {}
-    if (!rec) {
-      try { fs.unlinkSync(file); } catch {}
-      continue;
-    }
+    // Unreadable or an unknown shape (a sibling's newer schema, a partial
+    // write) proves nothing about staleness: skip it, never delete another
+    // app's live record.
+    if (!rec) continue;
     if (rec.pid === process.pid) continue;
     if (name === `${THIS_APP}.json`) {
       // A previous instance of this app: only meaningful while its pid lives.

@@ -2,6 +2,8 @@
 
 ## 1. Monaco Editor Optimization
 
+> **Status:** already applied: `src/components/CodeEditor.tsx` sets `scrollBeyondLastLine: false` and `renderLineHighlight: 'none'` on both editors and `wordBasedSuggestions: 'off'` on the main editor.
+
 ### Current Status
 The Monaco editor is already being configured with some performance options, but we can enhance it further.
 

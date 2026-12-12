@@ -103,7 +103,9 @@ if ($alreadyAccepted) {
     } | ConvertTo-Json
     New-Item -ItemType Directory -Path $AppData -Force | Out-Null
     [IO.File]::WriteAllText($acceptFile, $record, (New-Object Text.UTF8Encoding($false)))
-    [IO.File]::WriteAllText((Join-Path $Root "agreement-accepted.json"), $record, (New-Object Text.UTF8Encoding($false)))
+    # The install-folder copy is shareable with the folder, so it carries no user or machine name.
+    $folderRecord = $record | ConvertFrom-Json | Select-Object version, acceptedAt, acceptedIn | ConvertTo-Json
+    [IO.File]::WriteAllText((Join-Path $Root "agreement-accepted.json"), $folderRecord, (New-Object Text.UTF8Encoding($false)))
     Log "Agreement version $eulaVersion accepted. Recorded in $acceptFile" "Green"
 }
 
@@ -143,7 +145,7 @@ Log "Free disk on $($drive.Name): $freeGB GB (need ~30 GB here for the coder mod
 
 # Coder choice
 $coderKey = $Coder
-if ($coderKey -eq "auto") { $coderKey = if ($vramGB -ge 28) { "Q6_K" } elseif ($vramGB -ge 22) { "Q4_K_M" } else { "Q4_K_M" } }
+if ($coderKey -eq "auto") { $coderKey = if ($vramGB -ge 28) { "Q6_K" } else { "Q4_K_M" } }
 $coderInfo = $CoderFiles[$coderKey]
 $ctx = $coderInfo.Ctx
 if ($vramGB -ge 30 -and $coderKey -eq "Q6_K") { $ctx = 65536 } elseif ($coderKey -eq "Q6_K") { $ctx = 32768 }
@@ -230,7 +232,7 @@ if ($SkipModels -or $SkipOllama) {
 # ---------------------------------------------------------------------------
 Step "4/6 Coder model ($coderKey GGUF into .\models)"
 # ---------------------------------------------------------------------------
-New-Item -ItemType Directory -Path $ModelsDir -Force | Out-Null
+if (-not $DryRun) { New-Item -ItemType Directory -Path $ModelsDir -Force | Out-Null }
 $ggufPath = Join-Path $ModelsDir $coderInfo.Name
 $url = "$CoderRepo/$($coderInfo.Name)"
 if ($SkipModels) {

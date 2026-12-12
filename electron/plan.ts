@@ -18,7 +18,12 @@ export function isAdvisoryRequest(prompt: string): boolean {
   const p = (prompt || '').trim();
   if (!p) return false;
   if (isDocumentRequest(p)) return false;
-  if (EDIT_VERB_RE.test(p)) return false;
+  // "make recommendations", "suggest corrections", "what to optimize" use an
+  // edit verb but ask for advice; drop those phrases before the edit-verb veto.
+  const unadvised = p
+    .replace(/\b(make|suggest|offer)\s+(a\s+|any\s+)?(recommendation|suggestion|correction|improvement)s?\b/gi, ' ')
+    .replace(/\bwhat to optimi[sz]e\b/gi, ' ');
+  if (EDIT_VERB_RE.test(unadvised)) return false;
   return /\b(suggest|recommend|recommendations?|review|audit|analy[sz]e|analysis|inspect|assess|evaluate|critique|compare|explain|summari[sz]e|walk me through|what (?:do you|would you) (?:think|suggest|recommend)|any (?:ideas|suggestions)|find (?:bugs|issues|problems)|look for (?:bugs|issues|problems)|what'?s wrong)\b/i.test(p);
 }
 
@@ -31,13 +36,6 @@ export function detectNarratedIntent(text: string): boolean {
   }
   if (/:\s*$/.test(t) && t.length < 400) return true;
   return false;
-}
-
-export function detectCompletionClaim(text: string): boolean {
-  const t = (text || '').toLowerCase();
-  // "DONE:" at the start of a line is the format the system prompt asks for.
-  if (/(^|\n)\s*(?:\*\*|#+\s*)?done(?:\*\*)?\s*[:.!\-—]/.test(t)) return true;
-  return /\b(all (?:tasks|steps|changes) (?:are )?(?:complete|done|implemented)|task(?:s)? (?:is|are) (?:now )?complete|(?:implementation|changes?) (?:is|are|has been) complete|i(?:'ve| have) (?:now )?(?:completed|finished|implemented)|summary of (?:the )?changes|changes made:|done\.|complete\.)\b/.test(t);
 }
 
 // A fenced JSON block only becomes a tool call if it names a real tool: a reply

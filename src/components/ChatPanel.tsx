@@ -398,7 +398,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     }
     let count = 0;
     for (const m of messages) {
-      if (m.role === 'assistant' && m.senderModelType !== 'online' && m.content) {
+      if (m.role === 'assistant' && m.senderModelType !== 'local' && m.content) {
         count += Math.round(m.content.length / 3.5);
       }
     }
@@ -725,10 +725,6 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               className={`rounded-card p-3.5 transition-all ${
                 msg.role === 'user'
                   ? 'bg-role-user-600/15 border border-role-user-500/30 text-role-user-100 ml-6 shadow-sm'
-                  : msg.senderModelType === 'online'
-                  ? 'bg-[#151226] border border-role-architect-500/40 text-role-architect-100 mr-2 shadow-md shadow-role-architect-950/30'
-                  : msg.senderModelType === 'offline'
-                  ? 'bg-[#0d1c1a] border border-role-worker-500/40 text-role-worker-100 mr-2 shadow-md shadow-role-worker-950/30'
                   : 'bg-studio-panel/75 border border-studio-border text-slate-200 mr-2 shadow-sm'
               }`}
             >
@@ -736,7 +732,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                 <span className="font-semibold text-slate-300 flex items-center space-x-1.5">
                   {msg.role === 'user' ? (
                     <span>You</span>
-                  ) : msg.senderModelType === 'offline' || msg.senderRole === 'worker' ? (
+                  ) : msg.senderModelType === 'local' ? (
                     <div className="flex items-center space-x-1.5">
                       <div className="w-4 h-4 rounded-control bg-state-ok-500/25 border border-state-ok-500/50 flex items-center justify-center">
                         <Zap size={11} className="text-state-ok-300" />

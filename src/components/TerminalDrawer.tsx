@@ -157,7 +157,7 @@ const TerminalDrawerInner: React.FC<TerminalDrawerProps> = ({
           <button
             onClick={() => setHistory([])}
             className="p-1 hover:bg-studio-panel rounded text-slate-400 hover:text-slate-200 transition"
-            title="Clear Terminal (Ctrl+L)"
+            title="Clear Terminal"
           >
             <Trash2 size={12} />
           </button>

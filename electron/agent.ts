@@ -4,7 +4,7 @@ import { SHELL_NAME } from './tools';
 const LINE_COUNT_EXAMPLE = process.platform === 'win32' ? '(Get-Content docs/x.md).Count' : 'wc -l < docs/x.md';
 import {
   buildProjectProfile, buildRetrievalBlock, chooseJsonChecks, chooseVerifyCommands, compactVerifyOutput,
-  summarizeDiff, ProjectProfile
+  ProjectProfile
 } from './grounding';
 import { detectNarratedIntent, extractEmbeddedToolCalls, isAdvisoryRequest } from './plan';
 import { WebContents } from 'electron';
@@ -37,6 +37,12 @@ const LOOPBACK_BASE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?([/?#]
 
 /** run_command lines that only look at the workspace: the loop guard counts them, and an advisory run is held to them. */
 const READ_ONLY_COMMAND = /^\s*(get-childitem|gci|ls|dir|cat|type|get-content|gc|find|findstr|select-string|tree|wc|head|tail|measure-object|get-item|test-path)\b/i;
+/**
+ * Anything that lets a READ_ONLY_COMMAND line run or write something else: separators, pipes, redirection,
+ * subexpressions and script blocks (PowerShell evaluates `ls (Remove-Item x)`), and find's writing actions.
+ * An advisory run refuses these outright rather than trying to tell a harmless pipe from a writing one.
+ */
+const SHELL_CONTROL = /[;&|<>`(){}\r\n]|\s-(delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)\b/i;
 
 export interface AgentMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -377,76 +383,6 @@ export class AgentEngine {
     }
   }
 
-  /**
-   * Pure Local Dual-Brain Dispatcher (zero cloud tokens / $0.00 cost)
-   */
-  async callGemini(
-    messages: AgentMessage[],
-    model: string,
-    signal: AbortSignal,
-    taskMode: string,
-    useTools: boolean = true
-  ): Promise<{ content: string; toolCalls: any[]; promptTokens: number; candidateTokens: number }> {
-    const localModel = this.providerConfig.codingModel || 'Qwen3-Coder-30B-A3B-Instruct';
-    const res = await this.callLocalModel(messages, localModel, signal, taskMode, undefined, useTools);
-    return {
-      content: res.content,
-      toolCalls: res.toolCalls,
-      promptTokens: 0,
-      candidateTokens: 0
-    };
-  }
-
-  /**
-   * Direct Chat: 100% Sovereign Local Execution
-   */
-  async directGeminiChat(
-    messages: { role: string; content: string; images?: string[] }[],
-    model: string,
-    abortController: AbortController,
-    systemInstruction?: string,
-    images?: string[]
-  ): Promise<{ content: string; promptTokens: number; candidateTokens: number }> {
-    const formattedMessages: AgentMessage[] = [];
-    if (systemInstruction) {
-      formattedMessages.push({ role: 'system', content: systemInstruction });
-    }
-    for (const m of messages) {
-      formattedMessages.push({
-        role: (m.role === 'user' ? 'user' : m.role === 'assistant' ? 'assistant' : 'system') as any,
-        content: m.content,
-        images: m.images
-      });
-    }
-
-    if (images && images.length > 0) {
-      const lastUser = formattedMessages.slice().reverse().find(m => m.role === 'user');
-      if (lastUser) {
-        lastUser.images = [...(lastUser.images || []), ...images];
-      }
-    }
-
-    const targetModel = model || this.providerConfig.codingModel || 'Qwen3-Coder-30B-A3B-Instruct';
-    const res = await this.callLocalModel(formattedMessages, targetModel, abortController.signal, 'coding', undefined, false);
-    const content = res.content;
-    const promptTokens = Math.max(50, Math.round(content.length / 7));
-    const candidateTokens = Math.max(100, Math.round(content.length / 3.5));
-
-    try {
-      const lastUser = formattedMessages.slice().reverse().find(m => m.role === 'user');
-      if (lastUser && lastUser.content) {
-        this.writeLiveDialogue('USER', 'User Prompt', lastUser.content);
-      }
-      this.writeLiveDialogue('WORKER', `Local Model Response (${targetModel})`, `### 💻 Local Model (${targetModel}) ➔ @User\n\n${content}`);
-    } catch {}
-
-    return {
-      content,
-      promptTokens,
-      candidateTokens
-    };
-  }
-
   // =========================================================================
   // LOCAL ENGINE ARBITER
   //
@@ -473,6 +409,8 @@ export class AgentEngine {
   private engineProbeInFlight: Promise<LocalEngineStatus> | null = null;
   private ollamaSizeCache: Map<string, number> | null = null;
   private serverAliasLower: string | null = null;
+  /** Set once nvidia-smi is found missing (ENOENT), so it is not spawned again. */
+  private gpuProbeUnavailable = false;
 
   /** Secret for the local llama-server. Never an upstream cloud key. */
   private localApiKey(): string {
@@ -521,6 +459,7 @@ export class AgentEngine {
    */
   private readGpuMemory(): Promise<{ totalMiB: number; usedMiB: number; freeMiB: number; unified?: boolean } | undefined> {
     if (process.platform === 'darwin') return this.readUnifiedMemoryDarwin();
+    if (this.gpuProbeUnavailable) return process.platform === 'linux' ? Promise.resolve(this.readMemInfoLinux()) : Promise.resolve(undefined);
     return new Promise((resolve) => {
       try {
         execFile(
@@ -529,6 +468,8 @@ export class AgentEngine {
           { timeout: 2000, windowsHide: true },
           (err: any, stdout: any) => {
             if (err || !stdout) {
+              // No nvidia-smi on this machine: stop spawning a doomed process on every probe.
+              if (err?.code === 'ENOENT') this.gpuProbeUnavailable = true;
               if (process.platform === 'linux') return resolve(this.readMemInfoLinux());
               return resolve(undefined);
             }
@@ -851,12 +792,17 @@ export class AgentEngine {
   /** POST keep_alive:0 straight to the wire (no /api/version probe first), time-bounded. */
   async unloadOllamaModel(model: string, timeoutMs = 2000): Promise<boolean> {
     try {
-      await fetch('http://127.0.0.1:11434/api/generate', {
+      const res = await fetch('http://127.0.0.1:11434/api/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model, keep_alive: 0 }),
         signal: AbortSignal.timeout(timeoutMs)
       });
+      // A refused unload leaves the model resident: do not report it freed or drop it from presence.
+      if (!res.ok) {
+        console.warn('[VRAM Arbiter] unload refused', model, res.status);
+        return false;
+      }
       this.noteOllamaUnload(model);
       return true;
     } catch {
@@ -1219,7 +1165,8 @@ export class AgentEngine {
 
     const wantsStream = Boolean(onToken);
     const payload: any = {
-      model: is8080 ? 'Qwen3-Coder-30B-A3B-Instruct' : (model && !model.includes(':') ? model : actualModel),
+      // Declare what the probe found the server serving; llama.cpp ignores it, stricter servers do not.
+      model: this.engineStatus?.llamaServer.alias || actualModel,
       messages: formattedMessages,
       temperature: taskMode === 'general' ? 0.7 : 0.2,
       stream: wantsStream
@@ -2133,7 +2080,6 @@ WORKING METHOD (follow exactly):
       content: contextualizedPrompt,
       images: images && images.length > 0 ? images : undefined
     });
-    this.send('agent:message-added', { role: 'user', content: prompt, images });
     this.writeLiveDialogue('USER', 'User Prompt', prompt);
 
     // =========================================================================
@@ -2435,12 +2381,13 @@ WORKING METHOD (follow exactly):
       // `git checkout -- .` changes the workspace through the one tool an advisory
       // run would otherwise keep, so it is held to the read-only shape.
       const advisoryBlocked = toolName === 'write_file' || toolName === 'edit_file'
-        || (toolName === 'run_command' && !READ_ONLY_COMMAND.test(String(toolArgs.command || '').trim()));
+        || (toolName === 'run_command' && (!READ_ONLY_COMMAND.test(String(toolArgs.command || '').trim())
+          || SHELL_CONTROL.test(String(toolArgs.command || ''))));
       if (!refused && advisoryRun && advisoryBlocked) {
         refused = true;
         result = {
           success: false,
-          output: `Refused: this is an analysis request ("suggest", "review", "inspect"...), so nothing may change the workspace. Put your findings in your reply instead - concrete file:line references and what you would change. If the user wants the changes applied, they will ask.`
+          output: `Refused: this is an analysis request ("suggest", "review", "inspect"...), so nothing may change the workspace (run_command is limited to one read-only command, with no pipes, redirection, chaining or subexpressions). Put your findings in your reply instead - concrete file:line references and what you would change. If the user wants the changes applied, they will ask.`
         };
       }
       if (!refused && toolName === 'write_file') {
@@ -2765,10 +2712,16 @@ WORKING METHOD (follow exactly):
           localTokensAccumulated += countTokens(responseContent);
 
           if (toolCalls.length > 0) {
-            for (const call of toolCalls) {
+            for (let i = 0; i < toolCalls.length; i++) {
               if (signal.aborted) break;
-              const outcome = await executeToolCall(call, effectiveModel);
-              if (outcome === 'halt') break;
+              const outcome = await executeToolCall(toolCalls[i], effectiveModel);
+              if (outcome === 'halt') {
+                // Answer the calls the halt skipped, so the next request carries no tool_calls without results.
+                for (const rest of toolCalls.slice(i + 1)) {
+                  if (rest?.id) pushHistory({ role: 'tool', name: rest.function?.name || 'unknown', tool_call_id: rest.id, content: 'Skipped: the run halted on a repeated tool call before reaching this one.' });
+                }
+                break;
+              }
             }
 
             // Inspection budget. A run that has only read and searched for this

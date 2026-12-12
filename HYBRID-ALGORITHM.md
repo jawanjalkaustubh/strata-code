@@ -1,5 +1,7 @@
 # Strata Code — Local Dual-Brain Execution Algorithm
 
+> **Superseded 2026-09-20 (commit 7bb8574, "Remove the dual-brain (hybrid) mode: one local model per turn").** The engine now runs a single local worker loop; there is no architect, blueprint or review phase, and the config keys below no longer exist. Kept for history; see ARCHITECTURE.md.
+
 **Applies to:** `electron/agent.ts`, `electron/grounding.ts`, `electron/plan.ts`, `electron/tools.ts`
 **Date:** 2026-09-10
 

@@ -2,6 +2,24 @@
 title Strata Code - Local AI Studio
 cd /d "%~dp0"
 
+:: First run (fresh clone or wiped node_modules): install and build, like
+:: run-strata-code.command. The Desktop shortcut runs this hidden through
+:: run-strata-code.vbs, so a failure shows a message box instead of nothing.
+if not exist "node_modules\electron\dist\electron.exe" (
+    call npm install --no-audit --no-fund
+    if errorlevel 1 (
+        powershell -NoProfile -Command "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('npm install failed. Is Node.js installed? Run npm install in the Strata Code folder to see the error.', 'Strata Code')"
+        exit /b 1
+    )
+)
+if not exist "dist-electron\main.js" (
+    call npm run build
+    if errorlevel 1 (
+        powershell -NoProfile -Command "Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show('npm run build failed. Run npm run build in the Strata Code folder to see the error.', 'Strata Code')"
+        exit /b 1
+    )
+)
+
 :: Launch the app FIRST so the window is on screen before any model load
 :: starts. Loading the 26 GB coder model saturates the disk, PCIe and GPU
 :: for ~40 seconds; starting it before Electron made the app appear hung.

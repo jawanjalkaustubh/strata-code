@@ -52,8 +52,13 @@ export function ensureUnixPath(): void {
   const shell = process.env.SHELL || '/bin/zsh';
   try {
     // `-ilc` so .zprofile/.zshrc (where brew shellenv usually lives) are read.
-    const out = execFileSync(shell, ['-ilc', 'echo -n "$PATH"'], { encoding: 'utf-8', timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'] });
-    for (const p of String(out || '').trim().split(':')) if (p) parts.add(p);
+    // The value follows a marker: an rc file that prints a banner to stdout
+    // would otherwise be glued onto the first PATH entry.
+    const marker = '__STRATA_PATH__';
+    const out = execFileSync(shell, ['-ilc', `printf '${marker}%s' "$PATH"`], { encoding: 'utf-8', timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const text = String(out || '');
+    const at = text.lastIndexOf(marker);
+    if (at >= 0) for (const p of text.slice(at + marker.length).trim().split(':')) if (p) parts.add(p);
   } catch {}
   for (const p of ['/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin', path.join(os.homedir(), '.local', 'bin')]) parts.add(p);
   process.env.PATH = Array.from(parts).join(':');

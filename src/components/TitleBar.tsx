@@ -203,7 +203,6 @@ const TitleBarInner: React.FC<TitleBarProps> = ({
                     <X size={13} className="text-state-danger-400" />
                     <span>Close Current File</span>
                   </span>
-                  <kbd className="text-micro text-slate-500 font-mono">Ctrl+W</kbd>
                 </button>
 
                 <button
@@ -217,7 +216,6 @@ const TitleBarInner: React.FC<TitleBarProps> = ({
                     <RefreshCw size={13} className="text-role-user-400" />
                     <span>Refresh Workspace</span>
                   </span>
-                  <kbd className="text-micro text-slate-500 font-mono">Ctrl+R</kbd>
                 </button>
 
                 <div className="h-[1px] bg-studio-border my-1" />
@@ -263,7 +261,7 @@ const TitleBarInner: React.FC<TitleBarProps> = ({
                     <LogOut size={13} />
                     <span>Exit Strata Code</span>
                   </span>
-                  <kbd className="text-micro text-state-danger-400/60 font-mono">Alt+F4</kbd>
+                  <kbd className="text-micro text-state-danger-400/60 font-mono">{isMac ? 'Cmd+Q' : 'Alt+F4'}</kbd>
                 </button>
               </div>
             )}

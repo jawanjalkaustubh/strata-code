@@ -4,6 +4,7 @@ import { X, Sparkles, Cpu, HardDrive, ShieldCheck, Code2, Zap, Bug, ExternalLink
 import { SystemInfo } from '../types';
 import { STRATA_ICON } from '../assets/logo';
 import { SUPPORT, openExternal } from '../support';
+import { version as APP_VERSION } from '../../package.json';
 
 interface AboutModalProps {
   isOpen: boolean;
@@ -53,7 +54,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
               STRATA CODE
             </h2>
             <span className="text-micro text-role-worker-300/80 font-mono tracking-wide">
-              v1.0.0 • 🛡️ 100% Sovereign Local AI Studio
+              v{APP_VERSION} • 🛡️ 100% Sovereign Local AI Studio
             </span>
           </div>
         </div>
